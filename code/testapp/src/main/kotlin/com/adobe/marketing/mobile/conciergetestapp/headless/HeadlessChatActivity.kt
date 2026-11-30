@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -94,7 +95,9 @@ import com.adobe.marketing.mobile.concierge.ConciergeInteraction
 import com.adobe.marketing.mobile.concierge.ConciergeMessage
 import com.adobe.marketing.mobile.concierge.ConciergeSendResult
 import com.adobe.marketing.mobile.conciergetestapp.theme.ConciergeAppTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -106,6 +109,17 @@ private const val SURFACE =
 private const val CHECKOUT_ROUTING_HINT = "successful-checkout"
 private val CARD_WIDTH = 240.dp
 private val CARD_SPACING = 12.dp
+private val SUGGESTION_MAX_WIDTH = 240.dp
+
+// The empty state. A headless app owns its content; nothing is read from a theme JSON.
+private const val WELCOME_HEADING = "Welcome to Brand Concierge!"
+private const val WELCOME_SUBHEADING = "I'm your personal guide to sports gear, training and stores. Try one of these:"
+private val WELCOME_PROMPTS = listOf(
+    "I would like basketball shoes.",
+    "I want to see volleyball training plans.",
+    "Help me find running gear for my first 10K.",
+    "Where is the nearest store?"
+)
 
 /**
  * A chat UI drawn by the app on top of [ConciergeConversation]. The extension handles the session,
@@ -127,6 +141,7 @@ class HeadlessChatActivity : ComponentActivity() {
         }
     }
 }
+
 
 /** Keeps the conversation across configuration changes and closes it with the screen. */
 class HeadlessChatViewModel : ViewModel() {
@@ -176,12 +191,18 @@ class HeadlessChatViewModel : ViewModel() {
 
     private fun start() {
         error = null
+        Log.d(TAG, "Starting conversation")
         startJob = viewModelScope.launch {
-            try {
-                conversation = Concierge.conversation(listOf(SURFACE)).also { it.track(ConciergeInteraction.Opened) }
+            val started = try {
+                Concierge.conversation(listOf(SURFACE)).also { it.track(ConciergeInteraction.Opened) }
             } catch (e: ConciergeConfigurationException) {
                 error = e.message
+                Log.d(TAG, "Conversation failed to start: ${e.message}")
+                return@launch
             }
+            conversation = started
+            Log.d(TAG, "Conversation started")
+            logState(started)
         }
     }
 
@@ -190,9 +211,47 @@ class HeadlessChatViewModel : ViewModel() {
         conversation?.let {
             it.track(ConciergeInteraction.Closed)
             it.close()
+            Log.d(TAG, "Conversation closed")
         }
         conversation = null
     }
+
+    /**
+     * For debugging: logs what the conversation holds. Filter with `adb logcat -s HeadlessChat`.
+     * Messages are logged when anything but streaming text changes, so a streaming response logs
+     * once when it starts and once when it finishes.
+     */
+    private fun CoroutineScope.logState(conversation: ConciergeConversation) {
+        launch { conversation.state.collect { Log.d(TAG, "state: $it") } }
+        launch {
+            conversation.messages
+                .distinctUntilChangedBy { messages -> messages.map { if (it.isStreaming) it.copy(text = "") else it } }
+                .collect { messages ->
+                    Log.d(TAG, "messages (${messages.size}):")
+                    messages.forEachIndexed { i, message -> Log.d(TAG, "  [$i] ${message.describe()}") }
+                }
+        }
+    }
+}
+
+private fun ConciergeMessage.describe() = buildString {
+    append("$role id=$id")
+    if (isStreaming) append(" streaming")
+    append(" text=\"${text.replace("\n", "\\n")}\"")
+    if (elements.isNotEmpty()) append(" elements=${elements.map { it.describe() }}")
+    if (promptSuggestions.isNotEmpty()) append(" suggestions=$promptSuggestions")
+    if (sources.isNotEmpty()) append(" sources=${sources.map { "[${it.citationNumber}] ${it.url}" }}")
+    if (linkHints.isNotEmpty()) append(" linkHints=$linkHints")
+    if (feedbackEnabled) append(" feedback=${feedback ?: "none"}")
+}
+
+// The raw maps are left out to keep lines short.
+private fun ConciergeElement.describe() = when (this) {
+    is ConciergeElement.ProductCard ->
+        "ProductCard(id=$id, name=$productName, price=$productPrice, badge=$productBadge, primary=$primary, secondary=$secondary)"
+    is ConciergeElement.CtaButton -> "CtaButton(label=$label, url=$url)"
+    is ConciergeElement.Custom -> "Custom(rendererId=$rendererId)"
+    is ConciergeElement.Unknown -> "Unknown(type=$type)"
 }
 
 @Composable
@@ -223,6 +282,7 @@ private fun ConversationScreen(viewModel: HeadlessChatViewModel, conversation: C
     val state by conversation.state.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var grid by rememberSaveable { mutableStateOf(false) }
+    var stackSuggestions by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val uriHandler = LocalUriHandler.current
     val open: (String?) -> Unit = { url -> url?.let { runCatching { uriHandler.openUri(it) } } }
@@ -254,17 +314,14 @@ private fun ConversationScreen(viewModel: HeadlessChatViewModel, conversation: C
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Headless chat", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            Row(
-                Modifier
-                    .toggleable(value = grid, role = Role.Switch, onValueChange = { grid = it })
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Grid", style = MaterialTheme.typography.labelLarge)
-                Spacer(Modifier.width(8.dp))
-                Switch(checked = grid, onCheckedChange = null)
-            }
             TextButton(onClick = viewModel::newChat) { Text("New chat") }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            LabeledSwitch("Grid", grid) { grid = it }
+            LabeledSwitch("Stack prompts", stackSuggestions) { stackSuggestions = it }
         }
         HorizontalDivider()
         LazyColumn(
@@ -273,11 +330,15 @@ private fun ConversationScreen(viewModel: HeadlessChatViewModel, conversation: C
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            if (messages.isEmpty() && !state.isClosed) {
+                item { WelcomeView(onPromptClick = { conversation.send(it) }) }
+            }
             items(messages, key = { it.id }) { message ->
                 MessageView(
                     message = message,
                     showSuggestions = message.id == messages.last().id && state == ConciergeConversationState.Idle,
                     grid = grid,
+                    stackSuggestions = stackSuggestions,
                     onInteraction = onInteraction,
                     onRate = { conversation.sendFeedback(message.id, ConciergeFeedback(it)) }
                 )
@@ -325,11 +386,33 @@ private fun ConversationScreen(viewModel: HeadlessChatViewModel, conversation: C
     }
 }
 
+/** The welcome text and example prompts, shown until the first message. A tapped prompt is sent. */
+@Composable
+private fun WelcomeView(onPromptClick: (String) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(WELCOME_HEADING, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(WELCOME_SUBHEADING, style = MaterialTheme.typography.bodyMedium)
+        WELCOME_PROMPTS.forEach { prompt ->
+            Text(
+                prompt,
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .clickable { onPromptClick(prompt) }
+                    .padding(16.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 @Composable
 private fun MessageView(
     message: ConciergeMessage,
     showSuggestions: Boolean,
     grid: Boolean,
+    stackSuggestions: Boolean,
     onInteraction: (ConciergeInteraction) -> Unit,
     onRate: (ConciergeFeedback.Rating) -> Unit
 ) {
@@ -388,18 +471,48 @@ private fun MessageView(
             }
         }
         if (showSuggestions && message.promptSuggestions.isNotEmpty()) {
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                message.promptSuggestions.forEach { suggestion ->
-                    SuggestionChip(
-                        onClick = { onInteraction(ConciergeInteraction.PromptSuggestionClicked(suggestion)) },
-                        label = { Text(suggestion) }
-                    )
+            val onClick: (String) -> Unit = { onInteraction(ConciergeInteraction.PromptSuggestionClicked(it)) }
+            if (stackSuggestions) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    message.promptSuggestions.forEach { SuggestionPrompt(it, onClick) }
+                }
+            } else {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    message.promptSuggestions.forEach {
+                        SuggestionPrompt(it, onClick, Modifier.widthIn(max = SUGGESTION_MAX_WIDTH), maxLines = 3)
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SuggestionPrompt(
+    suggestion: String,
+    onClick: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE
+) {
+    SuggestionChip(
+        onClick = { onClick(suggestion) },
+        label = { Text(suggestion, Modifier.padding(vertical = 8.dp), maxLines = maxLines, overflow = TextOverflow.Ellipsis) },
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun LabeledSwitch(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge)
+        Spacer(Modifier.width(8.dp))
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
