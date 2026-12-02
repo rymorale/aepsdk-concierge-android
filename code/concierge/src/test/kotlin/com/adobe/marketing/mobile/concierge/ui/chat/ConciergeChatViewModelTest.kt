@@ -26,6 +26,9 @@ import com.adobe.marketing.mobile.MobileCore
 import com.adobe.marketing.mobile.concierge.ConciergeConstants
 import com.adobe.marketing.mobile.concierge.ConciergeAuthTokenHolder
 import com.adobe.marketing.mobile.concierge.ConciergeAuthTokenProvider
+import com.adobe.marketing.mobile.concierge.ConciergeCloseReason
+import com.adobe.marketing.mobile.concierge.ConciergeConversation
+import com.adobe.marketing.mobile.concierge.ConciergeConversationState
 import com.adobe.marketing.mobile.concierge.ConciergeDataHandoffEvent
 import com.adobe.marketing.mobile.concierge.ConciergeDataHandoffEventHandler
 import com.adobe.marketing.mobile.concierge.ConciergeDataHandoffRejectReason
@@ -863,6 +866,28 @@ class ConciergeChatViewModelTest {
             assertTrue(messages[2].content is MessageContent.Mixed)
             assertTrue(messages[3].content is MessageContent.CtaButton)
             assertEquals(DataHandoffDeliveryResult.Delivered, deliveryResult)
+        } finally {
+            vm.deactivateDataHandoffSession()
+        }
+    }
+
+    @Test
+    fun `opening the chat replaces a headless conversation on the same surfaces before anything is sent`() = runTest {
+        val headless = ConciergeConversation(
+            surfaces = ConciergeStateRepository.instance.state.value.surfaces,
+            sessionId = "session-1",
+            service = mockk(relaxed = true),
+            dispatch = {}
+        )
+        val chatClient = mockk<ConciergeConversationServiceClient>(relaxed = true)
+        val vm = ConciergeChatViewModel(app, FakeSpeechCapturing(), chatClient, sessionDispatcher = testDispatcher)
+
+        vm.activateDataHandoffSession()
+        try {
+            advanceUntilIdle()
+
+            assertEquals(ConciergeConversationState.Closed(ConciergeCloseReason.REPLACED), headless.state.value)
+            verify(exactly = 0) { chatClient.chat(any(), any(), any()) }
         } finally {
             vm.deactivateDataHandoffSession()
         }

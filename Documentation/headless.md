@@ -41,7 +41,7 @@ class ChatViewModel : ViewModel() {
 
 `Concierge.conversation` waits up to five seconds for the extension to be ready: the Brand Concierge configuration has been received, Edge Identity has an Experience Cloud ID, and no identity reset is in progress. If any of these is still missing, it throws `ConciergeConfigurationException`. It throws `IllegalArgumentException` if `surfaces` has no non-blank surface.
 
-The surfaces belong to the conversation. They don't change the surfaces of the built-in chat UI, and two conversations can use different surfaces. Only one conversation is open per set of surfaces: starting another conversation with the same surfaces closes the open one with `REPLACED`.
+The surfaces belong to the conversation. They don't change the surfaces of the built-in chat UI, and two conversations can use different surfaces. Only one conversation is open per set of surfaces: starting another conversation with the same surfaces, or opening the built-in chat UI on them, closes the open one with `REPLACED`.
 
 The conversation uses the session that was current when it started; `sessionId` returns it. When that session expires, the conversation closes with `SESSION_EXPIRED` the next time you send a message, and `send` returns `CLOSED`. Start a new conversation to continue.
 
@@ -99,7 +99,7 @@ Every failure is also reported as an `ErrorOccurred` event with the detail, incl
 | Reason | Meaning |
 | --- | --- |
 | `CLOSED_BY_APP` | `close()` was called. |
-| `REPLACED` | Another conversation started with the same surfaces. |
+| `REPLACED` | Another conversation started, or the built-in chat UI opened, with the same surfaces. |
 | `SESSION_EXPIRED` | The conversation's session expired. |
 | `IDENTITY_RESET` | Identities were reset. The messages are cleared. |
 
@@ -107,7 +107,7 @@ Only one reply runs at a time. `send` ignores a message while the state is `Resp
 
 After a failure, `retry()` sends the failed message again without adding another user message. A failed data handoff can't be retried.
 
-If the app goes to the background during a reply and the reply then fails with `Unreachable` or `Timeout`, the conversation sends the message once more when the app returns to the foreground, unless the session has expired. If that also fails, `state` is `Failed`.
+If the app goes to the background during a reply and the reply then fails with `Unreachable` or `Timeout`, the conversation sends the message once more when the app returns to the foreground, unless the session has expired. The resend uses the same XDM context and isn't reported as another query. If that also fails, `state` is `Failed`.
 
 `send` returns a `ConciergeSendResult`. You can ignore it, or use it to keep the user's text when a message wasn't sent:
 

@@ -490,17 +490,24 @@ class ConciergeConversationTest {
         val background = MutableStateFlow(true)
         service.responses = flow { throw IOException("Connection reset") }
         val conversation = conversation(appInBackground = background)
+        repository.updateXDMContext(mapOf("fan" to mapOf("seat" to "A1")))
 
         conversation.send("hello")
         assertEquals(ConciergeConversationState.Responding, conversation.state.value)
         assertEquals(listOf("hello"), conversation.messages.value.map { it.text })
         assertTrue(dispatched.none { it.name == names.ERROR_OCCURRED })
 
+        repository.updateXDMContext(mapOf("fan" to mapOf("seat" to "B2")))
         background.value = false
 
         assertEquals(ConciergeConversationState.Failed(ConciergeError.Unreachable), conversation.state.value)
         assertEquals(listOf("hello", "hello"), service.queries)
         assertEquals(1, dispatched.count { it.name == names.ERROR_OCCURRED })
+        // The resend is the same message: reported once, with the context it was sent with.
+        val submitted = dispatched.single { it.name == names.QUERY_SUBMITTED }
+        assertEquals(service.chatXdmFields[0], service.chatXdmFields[1])
+        assertEquals(mapOf("seat" to "A1"), service.chatXdmFields[1]["fan"])
+        assertEquals(mapOf("seat" to "A1"), (submitted.eventData[keys.XDM_FIELDS] as Map<*, *>)["fan"])
     }
 
     @Test
@@ -690,11 +697,13 @@ class ConciergeConversationTest {
         var handoffXdmFields: Map<String, Any>? = null
         val feedback = mutableListOf<Feedback>()
         val queries = mutableListOf<String>()
+        val chatXdmFields = mutableListOf<Map<String, Any>>()
         val sessionIds = mutableListOf<String?>()
         var cleanups = 0
 
         override fun chat(message: String, xdmFields: Map<String, Any>, sessionId: String?): Flow<ParsedConversationMessage> {
             queries.add(message)
+            chatXdmFields.add(xdmFields)
             sessionIds.add(sessionId)
             return responses
         }

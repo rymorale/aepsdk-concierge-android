@@ -36,6 +36,7 @@ import com.adobe.marketing.mobile.concierge.ConciergeSendResult
 import com.adobe.marketing.mobile.concierge.ConciergeSessionManager
 import com.adobe.marketing.mobile.concierge.ConciergeStateRepository
 import com.adobe.marketing.mobile.concierge.ConciergeTrackingEvent
+import com.adobe.marketing.mobile.concierge.PresentedResponse
 import com.adobe.marketing.mobile.concierge.DataHandoffDeliveryResult
 import com.adobe.marketing.mobile.concierge.cards.NativeCardController
 import com.adobe.marketing.mobile.concierge.network.Citation
@@ -82,6 +83,7 @@ import com.adobe.marketing.mobile.services.ServiceProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -312,12 +314,6 @@ class ConciergeChatViewModel : AndroidViewModel {
     private val dispatch: ((Event) -> Unit)?
 
     /**
-     * Prevents duplicate responseStarted events within a single conversation turn.
-     * Reset at the start of each new user message.
-     */
-    private var responseStartedDispatched = false
-
-    /**
      * Native JSON renderers of this chat and their element occurrences.
      * Main-thread confined.
      */
@@ -348,6 +344,9 @@ class ConciergeChatViewModel : AndroidViewModel {
     // feedback, and renewed after it closes, for example when its session expires. The transcript
     // outlives it.
     private var conversation: ConciergeConversation? = null
+
+    /** Opens [conversation] when the chat opens, before anything is sent. */
+    private var conversationOpening: Job? = null
 
     // Held while a send or data handoff waits for its conversation, including a handoff waiting to
     // reach the main thread from the event hub thread. Admits one at a time.
@@ -400,8 +399,6 @@ class ConciergeChatViewModel : AndroidViewModel {
         override fun onTurnStarted(isDataHandoff: Boolean) {
             currentTurnId = "turn-${++turnSequence}"
             currentTurnInteractionId = null
-            // A resend is a new interaction, so it reports its own ResponseStarted.
-            responseStartedDispatched = false
             turnIsDataHandoff = isDataHandoff
             turnInProgress = true
             turnPresented = false
@@ -410,8 +407,8 @@ class ConciergeChatViewModel : AndroidViewModel {
             _messages.update { currentMessages -> currentMessages + newAssistantPlaceholder() }
         }
 
-        override fun onTurnResponse(response: ParsedConversationMessage): Boolean =
-            onParsedMessage(response, turnContent).also { if (it) turnPresented = true }
+        override fun onTurnResponse(response: ParsedConversationMessage): PresentedResponse =
+            onParsedMessage(response, turnContent).also { if (it.visible) turnPresented = true }
 
         override fun onTurnDiscarded() {
             turnPresented = false
@@ -944,6 +941,12 @@ class ConciergeChatViewModel : AndroidViewModel {
      */
     private suspend fun liveConversation(generation: Long): ConciergeConversation {
         openConversation()?.let { return it }
+        // Waits for the conversation the chat opened with, rather than creating a second one.
+        conversationOpening?.join()
+        return openConversation() ?: newConversation(generation)
+    }
+
+    private suspend fun newConversation(generation: Long): ConciergeConversation {
         val sessionId = withContext(sessionDispatcher) {
             stateRepository.withConversation(generation) { sessionManager.getSessionId() }
         }
@@ -1120,12 +1123,13 @@ class ConciergeChatViewModel : AndroidViewModel {
      *
      * @param parsedMessage The parsed conversation message
      * @param contentBuilder StringBuilder tracking the full content
-     * @return whether this update added renderable content to the transcript.
+     * @return whether this update added renderable content to the transcript, and the product
+     * cards it rendered.
      */
     private fun onParsedMessage(
         parsedMessage: ParsedConversationMessage,
         contentBuilder: StringBuilder
-    ): Boolean {
+    ): PresentedResponse {
         Log.debug(
             ConciergeConstants.EXTENSION_NAME,
             TAG,
@@ -1145,45 +1149,19 @@ class ConciergeChatViewModel : AndroidViewModel {
         parsedMessage.interactionId?.let { currentTurnInteractionId = it }
 
         return when (parsedMessage.state) {
-            ConversationState.IN_PROGRESS -> {
-                val hasVisibleContent = parsedMessage.messageContent.isNotBlank()
-                if (!responseStartedDispatched && hasVisibleContent) {
-                    responseStartedDispatched = true
-                    dispatchTrackingEvent(ConciergeTrackingEvent.ResponseStarted(
-                        conversationId = currentConversationId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID,
-                        interactionId = parsedMessage.interactionId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID
-                    ))
-                }
-                appendToAssistantMessage(parsedMessage, contentBuilder)
-                hasVisibleContent
-            }
-
+            // The conversation reports the turn's analytics from what this returns.
             ConversationState.COMPLETED -> {
                 // For COMPLETED state, replace content if there is text or ordered elements.
                 // If both are absent, keep existing streamed content and just transition to Idle.
-                val hasVisibleContent = replaceAssistantMessageContent(parsedMessage)
-                // Ensure ResponseStarted precedes ResponseCompleted even if the server jumped
-                // straight to COMPLETED without an IN_PROGRESS chunk.
-                if (!responseStartedDispatched && hasVisibleContent) {
-                    responseStartedDispatched = true
-                    dispatchTrackingEvent(ConciergeTrackingEvent.ResponseStarted(
-                        conversationId = currentConversationId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID,
-                        interactionId = parsedMessage.interactionId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID
-                    ))
-                }
-                dispatchTrackingEvent(ConciergeTrackingEvent.ResponseCompleted(
-                    conversationId = currentConversationId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID,
-                    interactionId = parsedMessage.interactionId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID
-                ))
-                hasVisibleContent
+                replaceAssistantMessageContent(parsedMessage)
             }
 
             // The conversation ends the turn at an ERROR state without presenting it.
-            ConversationState.ERROR -> false
+            ConversationState.ERROR -> PresentedResponse(visible = false)
 
             else -> {
                 appendToAssistantMessage(parsedMessage, contentBuilder)
-                parsedMessage.messageContent.isNotBlank()
+                PresentedResponse(visible = parsedMessage.messageContent.isNotBlank())
             }
         }
     }
@@ -1218,15 +1196,16 @@ class ConciergeChatViewModel : AndroidViewModel {
      * Replaces the assistant message content with the final complete message
      *
      * @param parsedMessage The parsed message containing the final complete content
-     * @return whether the final content contains text or accepted render targets.
+     * @return whether the final content contains text or accepted render targets, and the
+     * product cards it rendered.
      */
-    private fun replaceAssistantMessageContent(parsedMessage: ParsedConversationMessage): Boolean {
+    private fun replaceAssistantMessageContent(parsedMessage: ParsedConversationMessage): PresentedResponse {
         if (hasElementCandidates(parsedMessage)) {
             // Native cards are activated here, once the turn has completed.
             val renderTargets = resolveElementRenderTargets(parsedMessage)
             if (renderTargets.isEmpty() && parsedMessage.messageContent.isBlank()) {
                 setLastAssistantMessageSseComplete(parsedMessage.feedbackEligible)
-                return false
+                return PresentedResponse(visible = false)
             }
             if (parsedMessage.messageContent.isNotEmpty()) {
                 // Text + ordered elements: keep the text message, then append elements.
@@ -1258,12 +1237,15 @@ class ConciergeChatViewModel : AndroidViewModel {
                 )
                 removeLastAssistantPlaceholder()
             }
-            appendOrderedElementMessages(renderTargets, parsedMessage.promptSuggestions)
-            return parsedMessage.messageContent.isNotBlank() || renderTargets.isNotEmpty()
+            val renderedCards = appendOrderedElementMessages(renderTargets, parsedMessage.promptSuggestions)
+            return PresentedResponse(
+                visible = parsedMessage.messageContent.isNotBlank() || renderTargets.isNotEmpty(),
+                renderedCards = renderedCards
+            )
         } else {
             if (parsedMessage.messageContent.isBlank() && parsedMessage.multimodalElements.isEmpty()) {
                 setLastAssistantMessageSseComplete(parsedMessage.feedbackEligible)
-                return false
+                return PresentedResponse(visible = false)
             }
             // Legacy path: text-only or mixed message
             val messageContent = if (parsedMessage.multimodalElements.isEmpty()) {
@@ -1292,7 +1274,7 @@ class ConciergeChatViewModel : AndroidViewModel {
                 feedbackEligible = parsedMessage.feedbackEligible,
                 linkHints = parsedMessage.linkHints
             )
-            return true
+            return PresentedResponse(visible = true)
         }
     }
 
@@ -1360,20 +1342,17 @@ class ConciergeChatViewModel : AndroidViewModel {
      *
      * Prompt suggestions are never dropped: they go on the product-card message, else on the last
      * native card, else on the last CTA. With no element rows, the turn's text message carries them.
+     *
+     * @return the built-in product cards rendered.
      */
     private fun appendOrderedElementMessages(
         renderTargets: List<ElementRenderTarget>,
         promptSuggestions: List<String> = emptyList()
-    ) {
+    ): List<MultimodalElement> {
         val builtInCardElements = renderTargets
             .filterIsInstance<ElementRenderTarget.BuiltInCard>()
             .map { it.element }
         var cardMessageAppended = false
-
-        if (builtInCardElements.isNotEmpty()) {
-            dispatchTrackingEvent(ConciergeTrackingEvent.CardsRendered.forCards(builtInCardElements))
-        }
-
         val suggestionsIndex = when {
             builtInCardElements.isNotEmpty() -> renderTargets.indexOfFirst { it is ElementRenderTarget.BuiltInCard }
             renderTargets.any { it is ElementRenderTarget.NativeCard } -> renderTargets.indexOfLast { it is ElementRenderTarget.NativeCard }
@@ -1415,6 +1394,7 @@ class ConciergeChatViewModel : AndroidViewModel {
         if (newMessages.isNotEmpty()) {
             _messages.update { it + newMessages }
         }
+        return builtInCardElements
     }
 
     /**
@@ -1679,6 +1659,28 @@ class ConciergeChatViewModel : AndroidViewModel {
     internal fun activateDataHandoffSession() {
         isDataHandoffSessionActive = true
         ActiveConciergeDataHandoffForwarder.register(dataHandoffForwarder)
+        openConversationEagerly()
+    }
+
+    /**
+     * Opens the chat's conversation when the chat first opens, which replaces an open headless
+     * conversation on the same surfaces. A chat reopened with its view model already has one, and
+     * doesn't open another.
+     */
+    private fun openConversationEagerly() {
+        if (conversation != null || conversationOpening?.isActive == true) return
+        val state = stateRepository.state.value
+        if (state.resetInProgress) return
+        conversationOpening = viewModelScope.launch {
+            try {
+                newConversation(state.resetGeneration)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The first message, handoff or feedback opens it instead.
+                Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Couldn't open the conversation: ${e.message}")
+            }
+        }
     }
 
     internal fun deactivateDataHandoffSession() {
@@ -1718,7 +1720,6 @@ class ConciergeChatViewModel : AndroidViewModel {
         nativeCards.disposeAll()
         imageProvider.clear()
         currentConversationId = null
-        responseStartedDispatched = false
         _state.value = ChatScreenState.Idle()
         _webviewOverlay.value = null
         _showWelcomeCard.value = welcomeConfig.value.showWelcomeCard

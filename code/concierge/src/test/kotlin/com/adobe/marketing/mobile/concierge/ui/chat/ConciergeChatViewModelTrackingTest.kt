@@ -472,6 +472,34 @@ class ConciergeChatViewModelTrackingTest {
         assertEquals("responseCompleted should remain paired with responseStarted", 1, completed)
     }
 
+    @Test
+    fun `turn events are reported once each, in the conversation's order`() = runTest {
+        val dispatched = mutableListOf<Event>()
+        val chatClient = mockk<ConciergeConversationServiceClient>()
+        val card = ParsedMultimodalItem.Card(MultimodalElement(id = "c1", content = mapOf("productName" to "Photoshop")))
+        every { chatClient.chat("show cards", emptyMap(), any()) } returns flow {
+            emit(ParsedConversationMessage(messageContent = "Here", state = ConversationState.IN_PROGRESS, conversationId = "conv-1", interactionId = "int-1"))
+            emit(ParsedConversationMessage(messageContent = "Here you go", state = ConversationState.COMPLETED, orderedElements = listOf(card), interactionId = "int-1"))
+        }
+        val vm = makeViewModel(chatClient = chatClient, dispatch = { dispatched.add(it) })
+
+        vm.processEvent(ChatEvent.SendMessage("show cards"))
+        advanceUntilIdle()
+
+        val name = ConciergeConstants.TrackingEvent.Name
+        val turnEvents = dispatched.filter {
+            it.name in setOf(name.QUERY_SUBMITTED, name.RESPONSE_STARTED, name.RESPONSE_COMPLETED, name.CARDS_RENDERED)
+        }
+        assertEquals(
+            listOf(name.QUERY_SUBMITTED, name.RESPONSE_STARTED, name.RESPONSE_COMPLETED, name.CARDS_RENDERED),
+            turnEvents.map { it.name }
+        )
+        turnEvents.drop(1).dropLast(1).forEach {
+            assertEquals("conv-1", it.eventData?.get(ConciergeConstants.TrackingEvent.EventData.Key.CONVERSATION_ID))
+            assertEquals("int-1", it.eventData?.get(ConciergeConstants.TrackingEvent.EventData.Key.INTERACTION_ID))
+        }
+    }
+
     // MARK: - chatOpened & chatClosed
 
     @Test

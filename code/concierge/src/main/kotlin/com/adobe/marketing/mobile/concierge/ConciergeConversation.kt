@@ -157,9 +157,8 @@ class ConciergeConfigurationException internal constructor(message: String) : Il
  * conversation rather than its own engine. Called on the conversation's dispatcher. The
  * conversation still keeps its own [ConciergeConversation.messages].
  *
- * While attached, the presenter reports `ResponseStarted`, `ResponseCompleted` and
- * `CardsRendered`, since only it knows what each response rendered. The conversation reports
- * every other turn event.
+ * The conversation reports every turn event, as it does with no presenter. The presenter only
+ * tells it what each response rendered: whether it showed content, and which product cards.
  */
 internal interface ConciergeConversationPresenter {
     /** Whether the presenter shows a transcript, including one from an earlier conversation. */
@@ -180,8 +179,8 @@ internal interface ConciergeConversationPresenter {
     /** A response attempt is starting. Called again when an interrupted message is resent. */
     fun onTurnStarted(isDataHandoff: Boolean)
 
-    /** Draws one non-error response chunk, and returns whether it rendered visible content. */
-    fun onTurnResponse(response: ParsedConversationMessage): Boolean
+    /** Draws one non-error response chunk, and returns what it rendered. */
+    fun onTurnResponse(response: ParsedConversationMessage): PresentedResponse
 
     /** Removes an attempt interrupted in the background, before it is resent. */
     fun onTurnDiscarded()
@@ -198,6 +197,15 @@ internal interface ConciergeConversationPresenter {
     /** The conversation closed. Called before an identity reset is acknowledged. */
     fun onClosed(reason: ConciergeCloseReason)
 }
+
+/**
+ * What a [ConciergeConversationPresenter] drew for one response chunk: whether it showed content,
+ * and the product cards it rendered, which the conversation reports as `CardsRendered`.
+ */
+internal data class PresentedResponse(
+    val visible: Boolean,
+    val renderedCards: List<MultimodalElement> = emptyList()
+)
 
 /**
  * A Brand Concierge conversation with no UI, for apps that draw the chat themselves. Create one
@@ -365,24 +373,24 @@ class ConciergeConversation internal constructor(
 
     /**
      * Streams the response to [query]. If the response fails while the app is in the background,
-     * the message is sent once more when the app returns to the foreground.
+     * the message is sent once more when the app returns to the foreground, with the same XDM
+     * context. `QuerySubmitted` is reported once: the resend is the same message.
      */
     private fun startChatTurn(query: String, submittedSnapshot: ConciergeStateRepository.XdmContextSnapshot? = null) {
         retryableQuery = null
         handoff = null
         if (!ownedByChatUi) ActiveConciergeDataHandoffForwarder.markUsed(handoffForwarder)
         setState(ConciergeConversationState.Responding)
+        val snapshot = submittedSnapshot ?: stateRepository.captureXDMContext()
         turnJob = scope.launch {
             var allowsBackgroundResend = appInBackground != null
             var querySubmitted = false
             while (true) {
-                val snapshot = submittedSnapshot ?: stateRepository.captureXDMContext()
                 val turn = Turn(newId(), snapshot.generation, query, allowsBackgroundResend)
                 turn.overlappedBackground = appInBackground?.value == true
                 activeTurn = turn
                 val outcome = runTurn(turn, snapshot) { sessionId, xdmFields ->
-                    // The chat UI reports a message once; headless reports every attempt.
-                    if (!ownedByChatUi || !querySubmitted) {
+                    if (!querySubmitted) {
                         report(ConciergeTrackingEvent.QuerySubmitted(query, xdmFields))
                         querySubmitted = true
                     }
@@ -783,11 +791,10 @@ class ConciergeConversation internal constructor(
     private fun onResponse(turn: Turn, response: ParsedConversationMessage) {
         response.conversationId?.let { conversationId = it }
         response.interactionId?.let { turn.interactionId = it }
-        presenter?.let { presenter ->
-            if (presenter.onTurnResponse(response)) turn.presented = true
-        }
+        val presented = presenter?.onTurnResponse(response)
+        if (presented?.visible == true) turn.presented = true
         if (response.state == ConversationState.COMPLETED) {
-            completeTurn(turn, response)
+            completeTurn(turn, response, presented)
             return
         }
         turn.text.append(response.messageContent)
@@ -796,7 +803,11 @@ class ConciergeConversation internal constructor(
         upsert(ConciergeMessage(turn.agentMessageId, ConciergeMessage.Role.AGENT, turn.text.toString(), isStreaming = true))
     }
 
-    private fun completeTurn(turn: Turn, response: ParsedConversationMessage) {
+    /**
+     * Completes [turn] and reports it. With a presenter, what it [presented] decides whether the
+     * response had content and which product cards were rendered; otherwise the response does.
+     */
+    private fun completeTurn(turn: Turn, response: ParsedConversationMessage, presented: PresentedResponse?) {
         turn.completed = true
         turn.completedPromptSuggestions = response.promptSuggestions
         val text = response.messageContent.ifBlank { turn.text.toString() }
@@ -805,8 +816,10 @@ class ConciergeConversation internal constructor(
         // Responses with CTA buttons are deterministic, so the built-in UI doesn't ask for feedback.
         val hasCta = response.orderedElements.any { it is ParsedMultimodalItem.Cta }
         val feedbackEnabled = response.feedbackEligible && !hasCta && interactionId != null
-        if (text.isNotBlank() || elements.isNotEmpty()) {
-            reportResponseStarted(turn)
+        val hasContent = text.isNotBlank() || elements.isNotEmpty()
+        // ResponseStarted precedes ResponseCompleted even when content first appears at completion.
+        if (presented?.visible ?: hasContent) reportResponseStarted(turn)
+        if (hasContent) {
             if (feedbackEnabled && interactionId != null) interactionIds[turn.agentMessageId] = interactionId
             upsert(
                 ConciergeMessage(
@@ -823,21 +836,21 @@ class ConciergeConversation internal constructor(
                 )
             )
         }
-        // The presenter reports what it rendered.
-        if (presenter != null) return
-        val unknown = ConciergeConstants.TrackingEvent.UNKNOWN_ID
-        report(ConciergeTrackingEvent.ResponseCompleted(conversationId ?: unknown, interactionId ?: unknown))
-        val cards = response.orderedElements.filterIsInstance<ParsedMultimodalItem.Card>().map { it.element }
+        report(ConciergeTrackingEvent.ResponseCompleted(reportedConversationId(), interactionId ?: UNKNOWN_ID))
+        val cards = presented?.renderedCards
+            ?: response.orderedElements.filterIsInstance<ParsedMultimodalItem.Card>().map { it.element }
         if (cards.isNotEmpty()) report(ConciergeTrackingEvent.CardsRendered.forCards(cards))
     }
 
     private fun reportResponseStarted(turn: Turn) {
         if (turn.responseStarted) return
         turn.responseStarted = true
-        if (presenter != null) return
-        val unknown = ConciergeConstants.TrackingEvent.UNKNOWN_ID
-        report(ConciergeTrackingEvent.ResponseStarted(conversationId ?: unknown, turn.interactionId ?: unknown))
+        report(ConciergeTrackingEvent.ResponseStarted(reportedConversationId(), turn.interactionId ?: UNKNOWN_ID))
     }
+
+    // The chat UI's transcript can continue an earlier conversation, whose ID applies until this
+    // one receives its own.
+    private fun reportedConversationId() = conversationId ?: presenter?.presentedConversationId ?: UNKNOWN_ID
 
     private fun hasResponse(turn: Turn) =
         if (presenter != null) turn.presented else _messages.value.any { it.id == turn.agentMessageId }
@@ -920,6 +933,7 @@ class ConciergeConversation internal constructor(
 
     private companion object {
         const val TAG = "ConciergeConversation"
+        const val UNKNOWN_ID = ConciergeConstants.TrackingEvent.UNKNOWN_ID
     }
 }
 
