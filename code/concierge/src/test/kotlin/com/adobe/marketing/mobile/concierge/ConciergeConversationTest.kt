@@ -504,6 +504,23 @@ class ConciergeConversationTest {
     }
 
     @Test
+    fun `a stream that ends early in the background is resent in the foreground`() = runTest {
+        val background = MutableStateFlow(true)
+        service.responses = flowOf(inProgress("Partial"))
+        val conversation = conversation(appInBackground = background)
+
+        conversation.send("hello")
+        assertEquals(ConciergeConversationState.Responding, conversation.state.value)
+
+        service.responses = flowOf(completed("Answer"))
+        background.value = false
+
+        assertEquals(ConciergeConversationState.Idle, conversation.state.value)
+        assertEquals(listOf("hello", "hello"), service.queries)
+        assertEquals(listOf("hello", "Answer"), conversation.messages.value.map { it.text })
+    }
+
+    @Test
     fun `the background resend is skipped when the session expired`() = runTest {
         val background = MutableStateFlow(true)
         service.responses = flow { throw IOException("Connection reset") }

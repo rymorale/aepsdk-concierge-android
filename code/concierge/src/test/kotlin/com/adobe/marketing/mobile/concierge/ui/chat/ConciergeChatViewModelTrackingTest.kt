@@ -90,6 +90,16 @@ class ConciergeChatViewModelTrackingTest {
         Dispatchers.resetMain()
     }
 
+    // Like the real session manager: no session until the first request starts [sessionId].
+    private fun startSessionOnFirstRequest(sessionId: String) {
+        var current: String? = null
+        every { ConciergeSessionManager.instance.currentSessionIdOrNull() } answers { current }
+        every { ConciergeSessionManager.instance.getSessionId() } answers {
+            current = sessionId
+            sessionId
+        }
+    }
+
     // MARK: - sessionInitialized
 
     @Test
@@ -160,6 +170,7 @@ class ConciergeChatViewModelTrackingTest {
         val chatClient = mockk<ConciergeConversationServiceClient>()
         val sessionManager = mockk<ConciergeSessionManager>()
         every { sessionManager.getSessionId() } returns "captured-session-id"
+        every { sessionManager.currentSessionIdOrNull() } returns "captured-session-id"
         every { chatClient.chat("Hi", emptyMap(), "captured-session-id") } returns flow { }
         val vm = ConciergeChatViewModel(
             app,
@@ -202,7 +213,7 @@ class ConciergeChatViewModelTrackingTest {
     fun `chat adopts pending context without changing submitted fields or tracking`() = runTest {
         val dispatched = mutableListOf<Event>()
         val chatClient = mockk<ConciergeConversationServiceClient>()
-        every { ConciergeSessionManager.instance.currentSessionIdOrNull() } returns null
+        startSessionOnFirstRequest("session-1")
         val fields = mapOf("tier" to "silver")
         ConciergeStateRepository.instance.updateXDMContext(fields)
         every { chatClient.chat("Hi", fields, "session-1") } returns flow { }
@@ -228,8 +239,7 @@ class ConciergeChatViewModelTrackingTest {
         val vm = makeViewModel(chatClient, dispatch = { dispatched.add(it) })
 
         vm.processEvent(ChatEvent.SendMessage("Hi"))
-        every { ConciergeSessionManager.instance.getSessionId() } returns "session-2"
-        every { ConciergeSessionManager.instance.currentSessionIdOrNull() } returns null
+        startSessionOnFirstRequest("session-2")
         ConciergeStateRepository.instance.updateXDMContext(mapOf("fresh" to true))
         advanceUntilIdle()
 
@@ -249,6 +259,7 @@ class ConciergeChatViewModelTrackingTest {
             assertTrue(Thread.currentThread() !== submittingThread)
             "session-1"
         }
+        every { sessionManager.currentSessionIdOrNull() } returns "session-1"
         every { chatClient.chat("Hi", emptyMap(), "session-1") } returns flow {
             delivered.complete(Unit)
         }
@@ -431,6 +442,8 @@ class ConciergeChatViewModelTrackingTest {
             .map { it.eventData?.get(ConciergeConstants.TrackingEvent.EventData.Key.INTERACTION_ID) }
         assertEquals(listOf("int-1", "int-2"), startedIds)
         assertEquals(listOf("int-2"), completedIds)
+        // The resend is the same message, so it is reported once.
+        assertEquals(1, dispatched.count { it.name == ConciergeConstants.TrackingEvent.Name.QUERY_SUBMITTED })
     }
 
     @Test
@@ -543,6 +556,7 @@ class ConciergeChatViewModelTrackingTest {
             notes = "Did not match my query"
         )
         vm.processEvent(FeedbackEvent.SubmitFeedback(feedback))
+        advanceUntilIdle()
 
         val event = dispatched.single { it.name == ConciergeConstants.TrackingEvent.Name.FEEDBACK_SUBMITTED }
         assertEquals("negative", event.eventData?.get(ConciergeConstants.TrackingEvent.EventData.Key.FEEDBACK_TYPE))
@@ -561,6 +575,7 @@ class ConciergeChatViewModelTrackingTest {
         vm.processEvent(FeedbackEvent.SubmitFeedback(
             Feedback(interactionId = "int-1", feedbackType = FeedbackType.POSITIVE)
         ))
+        advanceUntilIdle()
 
         val event = dispatched.single { it.name == ConciergeConstants.TrackingEvent.Name.FEEDBACK_SUBMITTED }
         assertEquals("positive", event.eventData?.get(ConciergeConstants.TrackingEvent.EventData.Key.FEEDBACK_TYPE))

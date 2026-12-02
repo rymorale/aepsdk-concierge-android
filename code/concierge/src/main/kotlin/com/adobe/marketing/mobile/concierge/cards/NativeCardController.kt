@@ -136,7 +136,7 @@ internal class NativeCardController(
     /** Next activation's [RenderableCard.sequence]; never reset, so values aren't reused. */
     private var nextSequence = 0
 
-    /** True while a chat or handoff turn is queued or running. */
+    /** True while a chat or handoff turn is being prepared or running. */
     val isBusy: StateFlow<Boolean> = busyState.asStateFlow()
 
     fun hasRenderer(rendererId: String?): Boolean = rendererLookup(rendererId) != null

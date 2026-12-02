@@ -153,6 +153,53 @@ enum class ConciergeSendResult {
 class ConciergeConfigurationException internal constructor(message: String) : IllegalStateException(message)
 
 /**
+ * Draws a [ConciergeConversation] for the built-in chat UI, which runs its turns through the
+ * conversation rather than its own engine. Called on the conversation's dispatcher. The
+ * conversation still keeps its own [ConciergeConversation.messages].
+ *
+ * While attached, the presenter reports `ResponseStarted`, `ResponseCompleted` and
+ * `CardsRendered`, since only it knows what each response rendered. The conversation reports
+ * every other turn event.
+ */
+internal interface ConciergeConversationPresenter {
+    /** Whether the presenter shows a transcript, including one from an earlier conversation. */
+    val hasTranscript: Boolean
+
+    /** The latest conversation ID the presenter saw, including one from an earlier conversation. */
+    val presentedConversationId: String?
+
+    /** The conversation started or stopped responding. */
+    fun onBusyChanged(busy: Boolean)
+
+    /** A typed message was accepted. */
+    fun onUserMessage(text: String)
+
+    /** A data handoff's local message was accepted. */
+    fun onLocalMessage(text: String)
+
+    /** A response attempt is starting. Called again when an interrupted message is resent. */
+    fun onTurnStarted(isDataHandoff: Boolean)
+
+    /** Draws one non-error response chunk, and returns whether it rendered visible content. */
+    fun onTurnResponse(response: ParsedConversationMessage): Boolean
+
+    /** Removes an attempt interrupted in the background, before it is resent. */
+    fun onTurnDiscarded()
+
+    /**
+     * Replaces a failed attempt: with error copy and [promptSuggestions] when [rendersError],
+     * otherwise silently (a data handoff).
+     */
+    fun onTurnFailed(rendersError: Boolean, promptSuggestions: List<String>)
+
+    /** The attempt in progress was stopped by a cancel or a close. */
+    fun onTurnCancelled()
+
+    /** The conversation closed. Called before an identity reset is acknowledged. */
+    fun onClosed(reason: ConciergeCloseReason)
+}
+
+/**
  * A Brand Concierge conversation with no UI, for apps that draw the chat themselves. Create one
  * with [Concierge.conversation].
  *
@@ -186,11 +233,16 @@ class ConciergeConversation internal constructor(
     // Null turns off the resend of a message interrupted while the app was in the background.
     private val appInBackground: StateFlow<Boolean>? = null,
     private val dispatch: (Event) -> Unit = MobileCore::dispatchEvent,
-    private val currentTimeMillis: () -> Long = System::currentTimeMillis
+    private val currentTimeMillis: () -> Long = System::currentTimeMillis,
+    // The built-in chat UI owns the service, the data handoff registration and SessionInitialized,
+    // since they outlive each conversation it renews.
+    private val ownedByChatUi: Boolean = false
 ) : Closeable {
 
     /** The surfaces this conversation was created with. */
     val surfaces: List<String> = surfaces.toList()
+
+    internal var presenter: ConciergeConversationPresenter? = null
 
     private val rootJob = SupervisorJob()
     private val scope = CoroutineScope(rootJob + dispatcher)
@@ -231,10 +283,12 @@ class ConciergeConversation internal constructor(
         stateRepository.registerResetParticipant(resetParticipant)
         scope.launch { stateRepository.state.collect { observeIdentityReset(it) } }
         appInBackground?.let { flow ->
-            scope.launch { flow.collect { inBackground -> if (inBackground) activeTurn?.overlappedBackground = true } }
+            scope.launch { flow.collect { inBackground -> if (inBackground) onAppBackgrounded() } }
         }
-        ActiveConciergeDataHandoffForwarder.markUsed(handoffForwarder)
-        report(ConciergeTrackingEvent.SessionInitialized)
+        if (!ownedByChatUi) {
+            ActiveConciergeDataHandoffForwarder.markUsed(handoffForwarder)
+            report(ConciergeTrackingEvent.SessionInitialized)
+        }
     }
 
     /**
@@ -243,7 +297,13 @@ class ConciergeConversation internal constructor(
      * @return [ConciergeSendResult.ACCEPTED] if the message was sent, otherwise why it was
      * ignored. Ignoring the result is safe.
      */
-    fun send(text: String): ConciergeSendResult {
+    fun send(text: String): ConciergeSendResult = send(text, null)
+
+    /**
+     * Sends [text] with the XDM context [snapshot] taken when the user sent it, which a resend
+     * reuses. The built-in chat UI uses this; null takes a new snapshot for every attempt.
+     */
+    internal fun send(text: String, snapshot: ConciergeStateRepository.XdmContextSnapshot?): ConciergeSendResult {
         val message = text.trim()
         val result = if (message.isEmpty()) ConciergeSendResult.BLANK else admissionRefusal() ?: ConciergeSendResult.ACCEPTED
         if (result != ConciergeSendResult.ACCEPTED) {
@@ -251,7 +311,8 @@ class ConciergeConversation internal constructor(
             return result
         }
         _messages.update { it + ConciergeMessage(newId(), ConciergeMessage.Role.USER, message) }
-        startChatTurn(message)
+        presenter?.onUserMessage(message)
+        startChatTurn(message, snapshot)
         return result
     }
 
@@ -292,22 +353,39 @@ class ConciergeConversation internal constructor(
     private fun isSessionExpired() = sessionManager.currentSessionIdOrNull() != sessionId
 
     /**
+     * Closes the conversation with [ConciergeCloseReason.SESSION_EXPIRED] if its session expired.
+     *
+     * @return whether it closed.
+     */
+    internal fun closeIfSessionExpired(): Boolean {
+        if (_state.value.isClosed || !isSessionExpired()) return false
+        close(ConciergeCloseReason.SESSION_EXPIRED)
+        return true
+    }
+
+    /**
      * Streams the response to [query]. If the response fails while the app is in the background,
      * the message is sent once more when the app returns to the foreground.
      */
-    private fun startChatTurn(query: String) {
+    private fun startChatTurn(query: String, submittedSnapshot: ConciergeStateRepository.XdmContextSnapshot? = null) {
         retryableQuery = null
-        ActiveConciergeDataHandoffForwarder.markUsed(handoffForwarder)
-        _state.value = ConciergeConversationState.Responding
+        handoff = null
+        if (!ownedByChatUi) ActiveConciergeDataHandoffForwarder.markUsed(handoffForwarder)
+        setState(ConciergeConversationState.Responding)
         turnJob = scope.launch {
             var allowsBackgroundResend = appInBackground != null
+            var querySubmitted = false
             while (true) {
-                val snapshot = stateRepository.captureXDMContext()
+                val snapshot = submittedSnapshot ?: stateRepository.captureXDMContext()
                 val turn = Turn(newId(), snapshot.generation, query, allowsBackgroundResend)
                 turn.overlappedBackground = appInBackground?.value == true
                 activeTurn = turn
                 val outcome = runTurn(turn, snapshot) { sessionId, xdmFields ->
-                    report(ConciergeTrackingEvent.QuerySubmitted(query, xdmFields))
+                    // The chat UI reports a message once; headless reports every attempt.
+                    if (!ownedByChatUi || !querySubmitted) {
+                        report(ConciergeTrackingEvent.QuerySubmitted(query, xdmFields))
+                        querySubmitted = true
+                    }
                     service.chat(query, xdmFields, sessionId)
                 }
                 activeTurn = null
@@ -335,9 +413,21 @@ class ConciergeConversation internal constructor(
         activeTurn = null
         job.cancel()
         stopStreaming()
+        presenter?.onTurnCancelled()
         if (_state.value == ConciergeConversationState.Responding) {
-            _state.value = ConciergeConversationState.Idle
+            setState(ConciergeConversationState.Idle)
         }
+    }
+
+    /**
+     * Completes the data handoff in progress with [ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION]
+     * and stops it, when the chat UI that received it goes away.
+     */
+    internal fun abandonHandoff() {
+        val request = handoff ?: return
+        if (turnJob?.isActive != true) return
+        request.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
+        cancel()
     }
 
     /**
@@ -366,6 +456,21 @@ class ConciergeConversation internal constructor(
             ConciergeFeedback.Rating.POSITIVE -> FeedbackType.POSITIVE
             ConciergeFeedback.Rating.NEGATIVE -> FeedbackType.NEGATIVE
         }
+        submitFeedback(conversationId, interactionId, type, feedback.categories, feedback.notes)
+    }
+
+    /**
+     * Reports and sends feedback on the response with [interactionId], in [conversationId]. The
+     * built-in chat UI passes its own conversation ID, which can come from an earlier conversation.
+     */
+    internal fun submitFeedback(
+        conversationId: String?,
+        interactionId: String,
+        type: FeedbackType,
+        categories: List<String>,
+        notes: String
+    ) {
+        if (_state.value.isClosed) return
         report(
             ConciergeTrackingEvent.FeedbackSubmitted(
                 conversationId = conversationId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID,
@@ -374,16 +479,16 @@ class ConciergeConversation internal constructor(
                     FeedbackType.POSITIVE -> ConciergeConstants.ChatInteraction.POSITIVE
                     FeedbackType.NEGATIVE -> ConciergeConstants.ChatInteraction.NEGATIVE
                 },
-                selectedOptions = feedback.categories,
-                notes = feedback.notes
+                selectedOptions = categories,
+                notes = notes
             )
         )
-        val request = Feedback(interactionId, type, feedback.categories, feedback.notes, conversationId)
-        val generation = repositoryState.resetGeneration
+        val request = Feedback(interactionId, type, categories, notes, conversationId)
+        val generation = stateRepository.state.value.resetGeneration
         scope.launch {
             stateRepository.withConversation(generation) { }
             if (!service.sendFeedback(request, generation)) {
-                Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Failed to send feedback for $messageId.")
+                Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Failed to send feedback for $interactionId.")
             }
         }
     }
@@ -452,12 +557,17 @@ class ConciergeConversation internal constructor(
     internal fun close(reason: ConciergeCloseReason, resetGeneration: Long = stateRepository.state.value.resetGeneration) {
         if (_state.value.isClosed) return
         val hadActiveTurn = turnJob?.isActive == true
-        val hadConversation = _messages.value.isNotEmpty() || hadActiveTurn
-        val endedConversationId = conversationId
+        val hadConversation = _messages.value.isNotEmpty() || hadActiveTurn || presenter?.hasTranscript == true
+        val endedConversationId = conversationId ?: presenter?.presentedConversationId
         OpenConciergeConversations.closed(this)
         ActiveConciergeDataHandoffForwarder.unregister(handoffForwarder)
         rootJob.cancel()
-        service.cleanup()
+        if (!ownedByChatUi) service.cleanup()
+        if (hadActiveTurn) {
+            handoff?.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
+            presenter?.onTurnCancelled()
+        }
+        presenter?.onClosed(reason)
         stateRepository.acknowledgeIdentityReset(
             resetParticipant, resetGeneration, hadConversation, endedConversationId, hadActiveTurn
         )
@@ -473,7 +583,15 @@ class ConciergeConversation internal constructor(
             stopStreaming()
         }
         Log.debug(ConciergeConstants.EXTENSION_NAME, TAG, "Conversation closed: $reason.")
-        _state.value = ConciergeConversationState.Closed(reason)
+        setState(ConciergeConversationState.Closed(reason))
+    }
+
+    /**
+     * Marks the response in progress as having run in the background. The chat UI also calls this
+     * straight from its lifecycle observer, so a quick background and foreground can't be missed.
+     */
+    internal fun onAppBackgrounded() {
+        activeTurn?.overlappedBackground = true
     }
 
     /** One agent response. [query] is the typed message it answers, or null for a data handoff. */
@@ -488,8 +606,13 @@ class ConciergeConversation internal constructor(
         var responseStarted = false
         var completed = false
         var overlappedBackground = false
+        // Whether the presenter rendered visible content for this attempt.
+        var presented = false
+        var completedPromptSuggestions: List<String> = emptyList()
         var failure: String? = null
         var error: ConciergeError = ConciergeError.Unknown
+        // The server's or the exception's own message, which a failed data handoff reports.
+        var failureMessage: String? = null
     }
 
     // INTERRUPTED: the response failed while the app was in the background and will be sent again.
@@ -509,7 +632,22 @@ class ConciergeConversation internal constructor(
 
     private class DataHandoffTimeoutException : Exception("Data handoff timed out")
 
-    private fun startDataHandoff(request: DataHandoff) {
+    /**
+     * Starts a data handoff for the built-in chat UI, with the XDM context [snapshot] taken when
+     * the handoff was received.
+     */
+    internal fun deliverHandoff(
+        event: ConciergeDataHandoffEvent,
+        snapshot: ConciergeStateRepository.XdmContextSnapshot,
+        completion: (DataHandoffDeliveryResult) -> Unit
+    ) {
+        startDataHandoff(DataHandoff(event, completion), snapshot)
+    }
+
+    private fun startDataHandoff(
+        request: DataHandoff,
+        capturedSnapshot: ConciergeStateRepository.XdmContextSnapshot? = null
+    ) {
         val rejection = when (admissionRefusal()) {
             null -> null
             ConciergeSendResult.IN_PROGRESS -> ConciergeDataHandoffRejectReason.CHAT_IN_PROGRESS
@@ -521,12 +659,13 @@ class ConciergeConversation internal constructor(
         }
 
         retryableQuery = null
-        val snapshot = stateRepository.captureXDMContext()
+        val snapshot = capturedSnapshot ?: stateRepository.captureXDMContext()
         val turn = Turn(newId(), snapshot.generation)
         request.event.localMessage?.let { text ->
             _messages.update { it + ConciergeMessage(newId(), ConciergeMessage.Role.APP, text) }
+            presenter?.onLocalMessage(text)
         }
-        _state.value = ConciergeConversationState.Responding
+        setState(ConciergeConversationState.Responding)
         handoff = request
         val job = scope.launch { request.complete(runDataHandoff(turn, snapshot, request.event)) }
         // Covers a close, an identity reset or a cancel before the handoff finished.
@@ -574,7 +713,7 @@ class ConciergeConversation internal constructor(
                 TurnOutcome.DELIVERED -> DataHandoffDeliveryResult.Delivered
                 TurnOutcome.EMPTY -> DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.EMPTY_RESPONSE)
                 TurnOutcome.FAILED, TurnOutcome.INTERRUPTED ->
-                    DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.DELIVERY_FAILED)
+                    DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.DELIVERY_FAILED, turn.failureMessage)
             }
         }
     } catch (e: DataHandoffTimeoutException) {
@@ -591,6 +730,7 @@ class ConciergeConversation internal constructor(
         snapshot: ConciergeStateRepository.XdmContextSnapshot,
         request: (sessionId: String, xdmFields: Map<String, Any>) -> Flow<ParsedConversationMessage>
     ): TurnOutcome {
+        presenter?.onTurnStarted(isDataHandoff = turn.query == null)
         try {
             val responses = stateRepository.withConversation(turn.generation) {
                 request(sessionId, stateRepository.resolveXDMContext(snapshot, sessionId))
@@ -600,6 +740,7 @@ class ConciergeConversation internal constructor(
                 .onEach { stateRepository.withConversation(turn.generation) { } }
                 .takeWhile { response ->
                     if (response.state == ConversationState.ERROR) {
+                        turn.failureMessage = response.messageContent
                         errorDetail = "Conversation error: ${response.messageContent}"
                     }
                     errorDetail == null
@@ -607,6 +748,10 @@ class ConciergeConversation internal constructor(
                 .collect { onResponse(turn, it) }
             return when {
                 errorDetail != null -> failTurn(turn, errorDetail!!, ConciergeError.InvalidResponseData)
+                // A connection closed cleanly mid-response in the background is as incomplete as
+                // one that dropped, so the partial answer isn't presented as final.
+                turn.query != null && appInBackground != null && turn.overlappedBackground && !turn.completed ->
+                    failTurn(turn, "Stream ended before completion", ConciergeError.Unreachable)
                 hasResponse(turn) -> finishTurn()
                 else -> failTurn(
                     turn, "Conversation ended with no response content", ConciergeError.InvalidResponseData,
@@ -617,6 +762,7 @@ class ConciergeConversation internal constructor(
             throw e
         } catch (e: Exception) {
             val error = e.toConciergeError()
+            turn.failureMessage = e.message
             // A connection dropped after the full response arrived leaves nothing to recover.
             return if (turn.completed && error.isTransport && hasResponse(turn)) {
                 finishTurn()
@@ -637,6 +783,9 @@ class ConciergeConversation internal constructor(
     private fun onResponse(turn: Turn, response: ParsedConversationMessage) {
         response.conversationId?.let { conversationId = it }
         response.interactionId?.let { turn.interactionId = it }
+        presenter?.let { presenter ->
+            if (presenter.onTurnResponse(response)) turn.presented = true
+        }
         if (response.state == ConversationState.COMPLETED) {
             completeTurn(turn, response)
             return
@@ -649,6 +798,7 @@ class ConciergeConversation internal constructor(
 
     private fun completeTurn(turn: Turn, response: ParsedConversationMessage) {
         turn.completed = true
+        turn.completedPromptSuggestions = response.promptSuggestions
         val text = response.messageContent.ifBlank { turn.text.toString() }
         val elements = response.rawElements.map { it.toConciergeElement() }
         val interactionId = turn.interactionId
@@ -673,6 +823,8 @@ class ConciergeConversation internal constructor(
                 )
             )
         }
+        // The presenter reports what it rendered.
+        if (presenter != null) return
         val unknown = ConciergeConstants.TrackingEvent.UNKNOWN_ID
         report(ConciergeTrackingEvent.ResponseCompleted(conversationId ?: unknown, interactionId ?: unknown))
         val cards = response.orderedElements.filterIsInstance<ParsedMultimodalItem.Card>().map { it.element }
@@ -682,15 +834,17 @@ class ConciergeConversation internal constructor(
     private fun reportResponseStarted(turn: Turn) {
         if (turn.responseStarted) return
         turn.responseStarted = true
+        if (presenter != null) return
         val unknown = ConciergeConstants.TrackingEvent.UNKNOWN_ID
         report(ConciergeTrackingEvent.ResponseStarted(conversationId ?: unknown, turn.interactionId ?: unknown))
     }
 
-    private fun hasResponse(turn: Turn) = _messages.value.any { it.id == turn.agentMessageId }
+    private fun hasResponse(turn: Turn) =
+        if (presenter != null) turn.presented else _messages.value.any { it.id == turn.agentMessageId }
 
     private fun finishTurn(): TurnOutcome {
         stopStreaming()
-        _state.value = ConciergeConversationState.Idle
+        setState(ConciergeConversationState.Idle)
         return TurnOutcome.DELIVERED
     }
 
@@ -708,17 +862,29 @@ class ConciergeConversation internal constructor(
             Log.debug(ConciergeConstants.EXTENSION_NAME, TAG, "$detail while in the background. Resending in the foreground.")
             turn.failure = detail
             turn.error = error
+            presenter?.onTurnDiscarded()
             return TurnOutcome.INTERRUPTED
         }
-        reportFailure(turn, detail, error)
+        // Like iOS, the chat UI doesn't track an empty data handoff response as an error.
+        val tracksError = !(ownedByChatUi && turn.query == null && outcome == TurnOutcome.EMPTY)
+        reportFailure(turn, detail, error, tracksError)
         return outcome
     }
 
-    private fun reportFailure(turn: Turn, detail: String, error: ConciergeError) {
+    private fun reportFailure(turn: Turn, detail: String, error: ConciergeError, tracksError: Boolean = true) {
         Log.error(ConciergeConstants.EXTENSION_NAME, TAG, detail)
-        report(ConciergeTrackingEvent.ErrorOccurred(detail))
+        if (tracksError) report(ConciergeTrackingEvent.ErrorOccurred(detail))
         retryableQuery = turn.query
-        _state.value = ConciergeConversationState.Failed(error)
+        presenter?.onTurnFailed(rendersError = turn.query != null, promptSuggestions = turn.completedPromptSuggestions)
+        setState(ConciergeConversationState.Failed(error))
+    }
+
+    // The presenter's busy state follows Responding.
+    private fun setState(state: ConciergeConversationState) {
+        val wasBusy = _state.value == ConciergeConversationState.Responding
+        _state.value = state
+        val busy = state == ConciergeConversationState.Responding
+        if (busy != wasBusy) presenter?.onBusyChanged(busy)
     }
 
     // An identity reset ends the conversation: its messages belonged to the previous identity.
@@ -743,7 +909,7 @@ class ConciergeConversation internal constructor(
         if (!url.isNullOrBlank()) report(ConciergeTrackingEvent.LinkClicked(url, origin))
     }
 
-    private fun report(trackingEvent: ConciergeTrackingEvent) {
+    internal fun report(trackingEvent: ConciergeTrackingEvent) {
         val event = trackingEvent.toEvent()
         // Logs only the event name: payloads can hold user text and XDM fields.
         Log.debug(ConciergeConstants.EXTENSION_NAME, TAG, "Dispatching tracking event: ${event.name}")

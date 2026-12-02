@@ -28,7 +28,11 @@ import com.adobe.marketing.mobile.concierge.ActiveConciergeDataHandoffForwarder
 import com.adobe.marketing.mobile.concierge.ConciergeDataHandoffEvent
 import com.adobe.marketing.mobile.concierge.ConciergeDataHandoffForwarder
 import com.adobe.marketing.mobile.concierge.ConciergeDataHandoffRejectReason
+import com.adobe.marketing.mobile.concierge.ConciergeCloseReason
 import com.adobe.marketing.mobile.concierge.ConciergeConstants
+import com.adobe.marketing.mobile.concierge.ConciergeConversation
+import com.adobe.marketing.mobile.concierge.ConciergeConversationPresenter
+import com.adobe.marketing.mobile.concierge.ConciergeSendResult
 import com.adobe.marketing.mobile.concierge.ConciergeSessionManager
 import com.adobe.marketing.mobile.concierge.ConciergeStateRepository
 import com.adobe.marketing.mobile.concierge.ConciergeTrackingEvent
@@ -36,7 +40,6 @@ import com.adobe.marketing.mobile.concierge.DataHandoffDeliveryResult
 import com.adobe.marketing.mobile.concierge.cards.NativeCardController
 import com.adobe.marketing.mobile.concierge.network.Citation
 import com.adobe.marketing.mobile.concierge.network.ConciergeConversationServiceClient
-import com.adobe.marketing.mobile.concierge.network.ConciergeHttpStatusException
 import com.adobe.marketing.mobile.concierge.network.ConversationService
 import com.adobe.marketing.mobile.concierge.network.ConversationState
 import com.adobe.marketing.mobile.concierge.network.CtaButton
@@ -46,7 +49,6 @@ import com.adobe.marketing.mobile.concierge.network.MultimodalElement
 import com.adobe.marketing.mobile.concierge.network.ParsedConversationMessage
 import com.adobe.marketing.mobile.concierge.network.ParsedMultimodalItem
 import com.adobe.marketing.mobile.concierge.network.RawMultimodalElement
-import com.adobe.marketing.mobile.concierge.network.RequestStartedFlow
 import com.adobe.marketing.mobile.concierge.ui.components.card.ProductActionButton
 import com.adobe.marketing.mobile.concierge.ui.components.footer.FeedbackState
 import com.adobe.marketing.mobile.concierge.ui.config.WelcomeConfig
@@ -79,39 +81,23 @@ import com.adobe.marketing.mobile.services.Log
 import com.adobe.marketing.mobile.services.ServiceProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onStart
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.flow.updateAndGet
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
-import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ConciergeChatViewModel : AndroidViewModel {
     companion object {
         private const val TAG = "ConciergeChatViewModel"
-        private const val MAX_PENDING_CONVERSATION_REQUESTS = 64
 
         /**
          * User-facing fallback shown in the chat when a conversation cannot be completed
@@ -344,135 +330,9 @@ class ConciergeChatViewModel : AndroidViewModel {
     /** The latest backend interaction id seen in the turn being streamed. */
     private var currentTurnInteractionId: String? = null
 
-    private sealed class ConversationRequest {
-        data class Chat(
-            val message: String,
-            val contextSnapshot: ConciergeStateRepository.XdmContextSnapshot
-        ) : ConversationRequest()
-        class DataHandoff(
-            val handoff: ConciergeDataHandoffEvent,
-            val contextSnapshot: ConciergeStateRepository.XdmContextSnapshot,
-            private val completion: (DataHandoffDeliveryResult) -> Unit,
-            private val onCompleted: (DataHandoff) -> Unit,
-            private val onReservationReleased: () -> Unit
-        ) : ConversationRequest() {
-            private val completed = AtomicBoolean(false)
-            private val reservationReleased = AtomicBoolean(false)
-
-            @Volatile
-            var requestJob: Job? = null
-
-            @Volatile
-            var timeoutJob: Job? = null
-
-            @Volatile
-            var firstChunkJob: Job? = null
-
-            private val firstChunkReceived = AtomicBoolean(false)
-            private val firstChunkTimeoutArmed = AtomicBoolean(false)
-
-            @Volatile
-            private var terminalResult: DataHandoffDeliveryResult? = null
-
-            val isCompleted: Boolean
-                get() = completed.get()
-
-            val timedOut: Boolean
-                get() = terminalResult ==
-                    DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.DELIVERY_TIMEOUT)
-
-            fun complete(result: DataHandoffDeliveryResult) {
-                if (markCompleted(result)) {
-                    completion(result)
-                }
-            }
-
-            fun completeAfterReleasingReservation(result: DataHandoffDeliveryResult) {
-                if (markCompleted(result)) {
-                    releaseReservation()
-                    completion(result)
-                }
-            }
-
-            fun timeout() {
-                completeAfterReleasingReservation(
-                    DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.DELIVERY_TIMEOUT)
-                )
-                requestJob?.cancel()
-            }
-
-            fun armFirstChunkTimeout(scope: CoroutineScope) {
-                if (!firstChunkTimeoutArmed.compareAndSet(false, true)) return
-                if (isCompleted || firstChunkReceived.get()) return
-
-                // RequestStartedFlow invokes this from its IO flow immediately before connect().
-                // Start undispatched so the delay deadline is registered before that callback
-                // returns, rather than waiting for the main dispatcher to run this coroutine.
-                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    delay(ConciergeConstants.DataHandoff.FIRST_CHUNK_TIMEOUT_MS)
-                    timeout()
-                }
-                firstChunkJob = job
-                if (isCompleted || firstChunkReceived.get()) {
-                    job.cancel()
-                    firstChunkJob = null
-                }
-            }
-
-            /**
-             * Disarms the first-chunk cap. Once the service has streamed anything at all it is
-             * demonstrably not wedged, so only the turn ceiling should still bound the request.
-             * Idempotent - called for every chunk, acts on the first.
-             */
-            fun noteChunkReceived() {
-                if (firstChunkReceived.compareAndSet(false, true)) {
-                    firstChunkJob?.cancel()
-                    firstChunkJob = null
-                }
-            }
-
-            fun releaseReservation() {
-                if (reservationReleased.compareAndSet(false, true)) {
-                    onReservationReleased()
-                }
-            }
-
-            private fun markCompleted(result: DataHandoffDeliveryResult): Boolean {
-                if (!completed.compareAndSet(false, true)) {
-                    return false
-                }
-                terminalResult = result
-                timeoutJob?.cancel()
-                firstChunkJob?.cancel()
-                onCompleted(this)
-                return true
-            }
-        }
-    }
-
-    private sealed class ConversationStreamResult {
-        object Delivered : ConversationStreamResult()
-        object Empty : ConversationStreamResult()
-
-        /** @param detail the underlying error text, when the stream provided one. */
-        data class Failed(val detail: String?) : ConversationStreamResult()
-
-        /**
-         * The connection dropped on a chat turn that was running while the app was in the
-         * background. The turn was rolled back without showing an error so it can be resent.
-         *
-         * @param detail the underlying transport error text, when available.
-         */
-        data class Interrupted(val detail: String?) : ConversationStreamResult()
-    }
-
-    // Whether the host app is in the background (its process lifecycle has stopped). A chat turn
-    // whose stream fails while backgrounded waits on this to clear before it is resent.
+    // Whether the host app is in the background (its process lifecycle has stopped). The
+    // conversation resends a chat turn whose stream fails while backgrounded once this clears.
     private val isAppInBackground = MutableStateFlow(false)
-
-    // Whether the current chat attempt ran at any point while the app was in the background.
-    // Reset at the start of every attempt.
-    private var chatAttemptBackgrounded = false
 
     // The whole app's lifecycle (ProcessLifecycleOwner in production), so moving between the host
     // app's own activities isn't treated as backgrounding. Owned by the ViewModel so a pending
@@ -484,24 +344,117 @@ class ConciergeChatViewModel : AndroidViewModel {
         override fun onStop(owner: LifecycleOwner) = onAppBackgrounded()
     }
 
-    private val conversationRequests = Channel<ConversationRequest>(MAX_PENDING_CONVERSATION_REQUESTS)
+    // The conversation that runs this chat's turns. Created on the first send, data handoff or
+    // feedback, and renewed after it closes, for example when its session expires. The transcript
+    // outlives it.
+    private var conversation: ConciergeConversation? = null
 
-    // reserveDataHandoffSlot() only ever admits one data handoff at a time, so this is never
-    // more than a single in-flight request.
+    // Held while a send or data handoff waits for its conversation, including a handoff waiting to
+    // reach the main thread from the event hub thread. Admits one at a time.
+    private val preparingTurn = AtomicBoolean(false)
+
+    // Whether the conversation is responding. Written on the main thread; data handoffs read it on
+    // the event hub thread.
     @Volatile
-    private var currentDataHandoff: ConversationRequest.DataHandoff? = null
-    private var currentChatJob: Job? = null
-    private val feedbackJobs = mutableSetOf<Job>()
-    private val resetParticipant = Any()
+    private var conversationResponding = false
+
+    // A data handoff waiting for its conversation.
+    @Volatile
+    private var pendingHandoff: PendingHandoff? = null
+
+    // Whether a response is in progress or being prepared. Drives the native cards' busy state.
+    private val turnBusy = MutableStateFlow(false)
+
+    // Where the presented response starts in the transcript, so a failed or discarded attempt rolls
+    // back everything it added: one response can append several element messages.
+    private var turnStartIndex = 0
+    private var turnInProgress = false
+    private var turnIsDataHandoff = false
+    private var turnPresented = false
+    private val turnContent = StringBuilder()
+
+    // Draws the conversation's turns into the transcript.
+    private val conversationPresenter = object : ConciergeConversationPresenter {
+        override val hasTranscript: Boolean
+            get() = _messages.value.isNotEmpty()
+
+        override val presentedConversationId: String?
+            get() = currentConversationId
+
+        override fun onBusyChanged(busy: Boolean) {
+            conversationResponding = busy
+            if (busy) {
+                // Carry forward any feedback dialog left open on an earlier turn.
+                _state.update { currentState -> ChatScreenState.Processing(feedback = currentState.feedback) }
+            } else {
+                turnInProgress = false
+                if (!preparingTurn.get()) finishConversation()
+            }
+            updateTurnBusy()
+        }
+
+        override fun onUserMessage(text: String) = appendUserMessage(text)
+
+        override fun onLocalMessage(text: String) = appendAgentMessage(text)
+
+        override fun onTurnStarted(isDataHandoff: Boolean) {
+            currentTurnId = "turn-${++turnSequence}"
+            currentTurnInteractionId = null
+            // A resend is a new interaction, so it reports its own ResponseStarted.
+            responseStartedDispatched = false
+            turnIsDataHandoff = isDataHandoff
+            turnInProgress = true
+            turnPresented = false
+            turnContent.setLength(0)
+            turnStartIndex = _messages.value.size
+            _messages.update { currentMessages -> currentMessages + newAssistantPlaceholder() }
+        }
+
+        override fun onTurnResponse(response: ParsedConversationMessage): Boolean =
+            onParsedMessage(response, turnContent).also { if (it) turnPresented = true }
+
+        override fun onTurnDiscarded() {
+            turnPresented = false
+            truncateMessagesTo(turnStartIndex)
+        }
+
+        override fun onTurnFailed(rendersError: Boolean, promptSuggestions: List<String>) {
+            turnInProgress = false
+            if (rendersError) {
+                // A partial response may have appended cards or CTAs, so roll the whole attempt
+                // back to one placeholder for the generic error copy.
+                _messages.update { currentMessages ->
+                    currentMessages.take(turnStartIndex) + newAssistantPlaceholder()
+                }
+                disposeRemovedNativeCards()
+                renderTurnMessage(DEFAULT_CONVERSATION_ERROR_MESSAGE, promptSuggestions)
+            } else {
+                // A data handoff fails silently: the app owns failure UX. Its localMessage was
+                // shown before the response started, so it stays, matching iOS.
+                truncateMessagesTo(turnStartIndex)
+                resetProcessingStateToIdle()
+            }
+        }
+
+        override fun onTurnCancelled() {
+            if (!turnInProgress) return
+            turnInProgress = false
+            if (turnIsDataHandoff || !turnPresented) {
+                truncateMessagesTo(turnStartIndex)
+            } else {
+                setLastAssistantMessageSseComplete()
+            }
+        }
+
+        override fun onClosed(reason: ConciergeCloseReason) {
+            if (reason == ConciergeCloseReason.IDENTITY_RESET) clearForIdentityReset()
+        }
+    }
+
     private var observedResetGeneration = 0L
+    private var clearedResetGeneration = 0L
     private val _identityResetInProgress = MutableStateFlow(false)
     internal val identityResetInProgress: StateFlow<Boolean> = _identityResetInProgress.asStateFlow()
-
-    // Total conversation requests (chat or data handoff) currently queued or processing.
-    // Chat messages increment/decrement this unconditionally as a queue-depth count; a data
-    // handoff instead requires it to be exactly 0 to be admitted at all (reserveDataHandoffSlot),
-    // making this field double as both a FIFO depth counter and a single-occupant exclusivity gate.
-    private val pendingConversationRequests = PendingRequestCounter()
 
     @Volatile
     private var isDataHandoffSessionActive = false
@@ -566,14 +519,13 @@ class ConciergeChatViewModel : AndroidViewModel {
         this.sessionDispatcher = sessionDispatcher
         this.appLifecycle = appLifecycle
         observedResetGeneration = stateRepository.state.value.resetGeneration
+        clearedResetGeneration = observedResetGeneration
         captureListener = createCaptureListener(observedResetGeneration)
-        stateRepository.registerResetParticipant(resetParticipant)
         this.nativeCards = NativeCardController(scope = viewModelScope)
         speechCapturing.setListener(captureListener)
-        startConversationProcessor()
         viewModelScope.launch {
-            combine(pendingConversationRequests.count, stateRepository.state) { pending, state ->
-                pending > 0 || state.resetInProgress
+            combine(turnBusy, stateRepository.state) { busy, state ->
+                busy || state.resetInProgress
             }.collect(nativeCards::setBusy)
         }
         viewModelScope.launch {
@@ -581,7 +533,7 @@ class ConciergeChatViewModel : AndroidViewModel {
                 _identityResetInProgress.value = state.resetInProgress
                 if (state.resetGeneration != observedResetGeneration) {
                     observedResetGeneration = state.resetGeneration
-                    endConversationForIdentityReset(state.resetGeneration)
+                    onIdentityReset(state.resetGeneration)
                 }
             }
         }
@@ -825,7 +777,6 @@ class ConciergeChatViewModel : AndroidViewModel {
             return
         }
         val generation = submissionState.resetGeneration
-        val feedbackWithConversationId = feedback.copy(conversationId = currentConversationId)
         // Update feedback state
         val feedbackState = when (feedback.feedbackType) {
             FeedbackType.POSITIVE -> FeedbackState.Positive
@@ -846,39 +797,28 @@ class ConciergeChatViewModel : AndroidViewModel {
         // Hide dialog
         updateFeedback(null)
 
-        dispatchTrackingEvent(ConciergeTrackingEvent.FeedbackSubmitted(
-            conversationId = currentConversationId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID,
-            interactionId = feedback.interactionId,
-            feedbackType = when (feedback.feedbackType) {
-                FeedbackType.POSITIVE -> ConciergeConstants.ChatInteraction.POSITIVE
-                FeedbackType.NEGATIVE -> ConciergeConstants.ChatInteraction.NEGATIVE
-            },
-            selectedOptions = feedback.selectedCategories,
-            notes = feedback.notes
-        ))
-
-        // Send feedback to the conversation service
-        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            stateRepository.withConversation(generation) { }
-
-            val success = chatService.sendFeedback(feedbackWithConversationId, generation)
-            if (success) {
-                Log.debug(
-                    TAG,
-                    "handleFeedbackSubmission",
-                    "Feedback sent successfully for turnId: ${feedback.interactionId}, conversationId: ${feedbackWithConversationId.conversationId}"
-                )
-            } else {
-                Log.warning(
-                    TAG,
-                    "handleFeedbackSubmission",
-                    "Failed to send feedback for turnId: ${feedback.interactionId}, conversationId: ${feedbackWithConversationId.conversationId}"
-                )
+        // The conversation ID can come from an earlier conversation, which the feedback is about.
+        val conversationId = currentConversationId
+        val submit = { target: ConciergeConversation ->
+            target.submitFeedback(
+                conversationId, feedback.interactionId, feedback.feedbackType,
+                feedback.selectedCategories, feedback.notes
+            )
+        }
+        val current = conversation?.takeIf { !it.state.value.isClosed }
+        if (current != null) {
+            submit(current)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                submit(liveConversation(generation))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Unable to send feedback: ${e.message}")
             }
         }
-        feedbackJobs.add(job)
-        job.invokeOnCompletion { feedbackJobs.remove(job) }
-        job.start()
     }
 
     /**
@@ -930,7 +870,7 @@ class ConciergeChatViewModel : AndroidViewModel {
     }
 
     /**
-     * Handles sending a user message
+     * Handles sending a user message. Ignored while a response is in progress, like on iOS.
      * @param messageText The text of the message to send
      */
     private fun handleSendMessage(messageText: String) {
@@ -939,20 +879,12 @@ class ConciergeChatViewModel : AndroidViewModel {
             Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Message rejected while identity reset is pending.")
             return
         }
-
-        val contextSnapshot = stateRepository.captureXDMContext()
-        pendingConversationRequests.incrementAndGet()
-        val request = ConversationRequest.Chat(messageText, contextSnapshot)
-        if (conversationRequests.trySend(request).isFailure) {
-            pendingConversationRequests.decrementAndGet()
-            Log.warning(
-                ConciergeConstants.EXTENSION_NAME,
-                TAG,
-                "Unable to queue chat message because the conversation queue is full or closed."
-            )
-            handleProcessingError("Unable to queue chat message")
+        if (conversationResponding || !preparingTurn.compareAndSet(false, true)) {
+            Log.debug(ConciergeConstants.EXTENSION_NAME, TAG, "Message ignored while a response is in progress.")
             return
         }
+        // Taken now so the message, and a resend of it, carries the XDM context it was sent with.
+        val contextSnapshot = stateRepository.captureXDMContext()
 
         if (_showWelcomeCard.value) {
             dismissWelcomeCard()
@@ -961,188 +893,95 @@ class ConciergeChatViewModel : AndroidViewModel {
         _inputState.update { UserInputState.Empty }
         // Carry forward any feedback dialog left open on an earlier turn.
         _state.update { currentState -> ChatScreenState.Processing(feedback = currentState.feedback) }
-    }
+        updateTurnBusy()
 
-    /**
-     * Drains the shared conversation queue one request at a time.
-     *
-     * Every request is isolated: an escaping throw is contained here rather than ending the
-     * `for` loop, because this coroutine is the only consumer of [conversationRequests]. Losing it
-     * would strand every later chat message unprocessed and leave [pendingConversationRequests]
-     * permanently above zero, so every later handoff would be rejected with `CHAT_IN_PROGRESS`
-     * forever. A [CancellationException] is only allowed to stop the loop when this coroutine has
-     * genuinely been cancelled (the ViewModel is going away).
-     */
-    private fun startConversationProcessor() {
+        val current = openConversation()
+        if (current != null) {
+            preparingTurn.set(false)
+            sendOnConversation(current, messageText, contextSnapshot)
+            return
+        }
         viewModelScope.launch {
-            for (request in conversationRequests) {
-                when (request) {
-                    is ConversationRequest.Chat -> {
-                        try {
-                            supervisorScope {
-                                val turn = async(start = CoroutineStart.LAZY) {
-                                    val sessionId = withContext(sessionDispatcher) {
-                                        stateRepository.withConversation(request.contextSnapshot.generation) {
-                                            sessionManager.getSessionId()
-                                        }
-                                    }
-                                    stateRepository.withConversation(request.contextSnapshot.generation) {
-                                        val xdmFields = stateRepository.resolveXDMContext(request.contextSnapshot, sessionId)
-                                        dispatchTrackingEvent(ConciergeTrackingEvent.QuerySubmitted(request.message, xdmFields))
-                                    }
-                                    val xdmFields = stateRepository.resolveXDMContext(request.contextSnapshot, sessionId)
-                                    processChatRequest(request.message, xdmFields, sessionId, request.contextSnapshot)
-                                }
-                                currentChatJob = turn
-                                turn.await()
-                            }
-                        } catch (e: CancellationException) {
-                            if (!isActive) throw e
-                            Log.warning(
-                                ConciergeConstants.EXTENSION_NAME,
-                                TAG,
-                                "Chat request was cancelled: ${e.message}"
-                            )
-                            resetProcessingStateToIdle()
-                        } catch (e: Exception) {
-                            Log.warning(
-                                ConciergeConstants.EXTENSION_NAME,
-                                TAG,
-                                "Chat request failed unexpectedly: ${e.message}"
-                            )
-                            handleProcessingError("Unable to prepare chat request: ${e.message}")
-                        } finally {
-                            currentChatJob = null
-                            pendingConversationRequests.decrementAndGet()
-                        }
-                    }
-                    is ConversationRequest.DataHandoff -> {
-                        try {
-                            processDataHandoffRequest(request)
-                        } catch (e: CancellationException) {
-                            request.complete(
-                                DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION)
-                            )
-                            if (!isActive) throw e
-                            Log.warning(
-                                ConciergeConstants.EXTENSION_NAME,
-                                TAG,
-                                "Data handoff request was cancelled: ${e.message}"
-                            )
-                            resetProcessingStateToIdle()
-                        } catch (e: Exception) {
-                            Log.warning(
-                                ConciergeConstants.EXTENSION_NAME,
-                                TAG,
-                                "Data handoff request failed unexpectedly: ${e.message}"
-                            )
-                            request.complete(
-                                DataHandoffDeliveryResult.Failed(
-                                    ConciergeDataHandoffRejectReason.DELIVERY_FAILED,
-                                    e.message
-                                )
-                            )
-                            resetProcessingStateToIdle()
-                        } finally {
-                            request.releaseReservation()
-                        }
-                    }
-                }
+            try {
+                val live = liveConversation(contextSnapshot.generation)
+                preparingTurn.set(false)
+                sendOnConversation(live, messageText, contextSnapshot)
+            } catch (e: CancellationException) {
+                preparingTurn.set(false)
+                Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Chat request was cancelled: ${e.message}")
+                resetProcessingStateToIdle()
+                throw e
+            } catch (e: Exception) {
+                preparingTurn.set(false)
+                Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Chat request failed unexpectedly: ${e.message}")
+                handleProcessingError("Unable to prepare chat request: ${e.message}")
+            } finally {
+                updateTurnBusy()
             }
         }
     }
 
-    /**
-     * Runs [block], rethrowing [CancellationException] but reporting any other exception via
-     * [handleConversationError] and returning [onError]'s value instead.
-     */
-    private suspend fun <T> reportingConversationErrors(
-        errorPrefix: String,
-        onError: () -> T,
-        block: suspend () -> T
-    ): T = try {
-        block()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        handleConversationError("$errorPrefix: ${e.message}")
-        onError()
-    }
-
-    private suspend fun processChatRequest(
+    private fun sendOnConversation(
+        target: ConciergeConversation,
         messageText: String,
-        xdmFields: Map<String, Any>,
-        sessionId: String,
         contextSnapshot: ConciergeStateRepository.XdmContextSnapshot
     ) {
-        val generation = contextSnapshot.generation
-        stateRepository.withConversation(generation) { }
-        responseStartedDispatched = false
-
-        appendUserMessage(messageText)
-
-        // Transition to processing state, carrying forward any feedback dialog left open on an
-        // earlier turn.
-        _state.update { currentState ->
-            ChatScreenState.Processing(feedback = currentState.feedback)
+        val result = target.send(messageText, contextSnapshot)
+        if (result != ConciergeSendResult.ACCEPTED) {
+            Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Message not sent: $result.")
+            if (!conversationResponding) resetProcessingStateToIdle()
         }
+        updateTurnBusy()
+    }
 
-        reportingConversationErrors("Failed to send message", onError = {}) {
-            // The OS can drop the streaming connection while the app is in the background. Rather
-            // than greeting the user with an error when they return, resend the question once the
-            // app is back in the foreground. Only one resend is attempted per message.
-            var resendAvailable = true
-            var attemptSessionId = sessionId
-            var attemptXdmFields = xdmFields
-            while (true) {
-                chatAttemptBackgrounded = isAppInBackground.value
-                val result = streamConversation(
-                    chatService.chat(messageText.trim(), attemptXdmFields, attemptSessionId).onEach {
-                        stateRepository.withConversation(generation) { }
-                    },
-                    isDataHandoff = false,
-                    resendAvailable = resendAvailable,
-                    attemptBackgrounded = { chatAttemptBackgrounded }
-                )
-                if (result !is ConversationStreamResult.Interrupted) break
-                resendAvailable = false
-                isAppInBackground.first { !it }
-                stateRepository.withConversation(generation) { }
-                // The app may have stayed in the background past the session timeout. Sending on
-                // the expired session would also revive it, since every request refreshes its
-                // activity timestamp, so resend on a new session with that session's XDM context.
-                val activeSessionId = withContext(sessionDispatcher) {
-                    stateRepository.withConversation(generation) { sessionManager.currentSessionIdOrNull() }
-                }
-                if (activeSessionId != attemptSessionId) {
-                    attemptSessionId = withContext(sessionDispatcher) {
-                        stateRepository.withConversation(generation) { sessionManager.getSessionId() }
-                    }
-                    attemptXdmFields = stateRepository.resolveXDMContext(contextSnapshot, attemptSessionId)
-                    Log.debug(
-                        ConciergeConstants.EXTENSION_NAME,
-                        TAG,
-                        "Session expired while the app was in the background; resending on a new session."
-                    )
-                }
-                // The discarded attempt may already have reported ResponseStarted; the resend is
-                // a new interaction, so let it report its own.
-                responseStartedDispatched = false
-                Log.debug(
-                    ConciergeConstants.EXTENSION_NAME,
-                    TAG,
-                    "Resending chat message interrupted while the app was in the background."
-                )
-            }
+    /** The conversation, unless it closed or its session expired, which closes it. */
+    private fun openConversation(): ConciergeConversation? =
+        conversation?.takeIf { !it.state.value.isClosed && !it.closeIfSessionExpired() }
+
+    /**
+     * Returns the open conversation, or renews it on the current session. The transcript stays, so
+     * a renewal after the session expired continues the chat on a new session.
+     */
+    private suspend fun liveConversation(generation: Long): ConciergeConversation {
+        openConversation()?.let { return it }
+        val sessionId = withContext(sessionDispatcher) {
+            stateRepository.withConversation(generation) { sessionManager.getSessionId() }
+        }
+        stateRepository.withConversation(generation) { }
+        openConversation()?.let { return it }
+        conversation?.presenter = null
+        return ConciergeConversation(
+            surfaces = stateRepository.state.value.surfaces,
+            sessionId = sessionId,
+            stateRepository = stateRepository,
+            sessionManager = sessionManager,
+            service = chatService,
+            appInBackground = isAppInBackground,
+            dispatch = { event -> dispatch?.invoke(event) },
+            ownedByChatUi = true
+        ).also {
+            it.presenter = conversationPresenter
+            conversation = it
         }
     }
+
+    private fun updateTurnBusy() {
+        turnBusy.value = preparingTurn.get() || conversationResponding
+    }
+
+    private fun newAssistantPlaceholder() = ChatMessage(
+        content = MessageContent.Text(""),
+        isFromUser = false,
+        timestamp = System.currentTimeMillis(),
+        citations = emptyList()
+    )
 
     /**
      * Called when the host app moves to the background (process lifecycle `ON_STOP`).
      */
     private fun onAppBackgrounded() {
         isAppInBackground.value = true
-        chatAttemptBackgrounded = true
+        conversation?.onAppBackgrounded()
     }
 
     /**
@@ -1194,366 +1033,57 @@ class ConciergeChatViewModel : AndroidViewModel {
             completion(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
             return
         }
-        if (!reserveDataHandoffSlot()) {
+        if (conversationResponding || !preparingTurn.compareAndSet(false, true)) {
             completion(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.CHAT_IN_PROGRESS))
             return
         }
 
-        // Capture the held context here rather than when the processor picks the request up, so
-        // that a chat turn and a data handoff both snapshot at submit time. Otherwise an
-        // updateXDMContext made after sendDataHandoff returns could still land in this handoff.
+        // Capture the held context here rather than on the main thread, so that an
+        // updateXDMContext made after sendDataHandoff returns can't land in this handoff.
         val contextSnapshot = stateRepository.captureXDMContext()
-
-        val request = ConversationRequest.DataHandoff(
-            result,
-            contextSnapshot,
-            completion,
-            { handoff -> if (currentDataHandoff === handoff) currentDataHandoff = null },
-            { pendingConversationRequests.decrementAndGet() }
-        )
-        currentDataHandoff = request
+        val request = PendingHandoff(completion)
+        pendingHandoff = request
         if (!isDataHandoffSessionActive || stateRepository.state.value.resetInProgress) {
-            request.releaseReservation()
+            pendingHandoff = null
+            preparingTurn.set(false)
             request.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
             return
         }
-        // Mark the chat busy as soon as the slot is reserved rather than waiting for the processor
-        // to pick the request up. Between those two points the reservation already rejects further
-        // handoffs with CHAT_IN_PROGRESS, so leaving the composer enabled would let a chat message
-        // slip into the queue behind the handoff and sit there - cleared from the input and absent
-        // from the transcript - until the handoff's turn finished.
+        // Mark the chat busy now rather than when the handoff reaches the main thread, so the
+        // composer can't send a message ahead of it.
         _state.update { currentState -> ChatScreenState.Processing(feedback = currentState.feedback) }
-        request.timeoutJob = viewModelScope.launch {
-            delay(ConciergeConstants.DataHandoff.DELIVERY_TIMEOUT_MS)
-            request.timeout()
-        }
-        // The request can be completed (e.g. by deactivation) before the assignment above lands,
-        // in which case markCompleted cancelled a still-null job; cancel it here instead so the
-        // timer doesn't outlive the request it was bounding.
-        if (request.isCompleted) {
-            request.timeoutJob?.cancel()
-        }
-        if (conversationRequests.trySend(request).isFailure) {
-            request.releaseReservation()
-            request.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.DELIVERY_FAILED))
-            resetProcessingStateToIdle()
-        }
-    }
-
-    private fun reserveDataHandoffSlot(): Boolean = pendingConversationRequests.compareAndSet(0, 1)
-
-    private suspend fun processDataHandoffRequest(request: ConversationRequest.DataHandoff) {
-        stateRepository.withConversation(request.contextSnapshot.generation) { }
-        // enqueueDataHandoff marks the chat busy when it reserves the slot, so both of these
-        // early exits have to hand the composer back - nothing further in this function runs to
-        // do it for them, and a stuck Processing state outlives the handoff and the chat session.
-        if (request.isCompleted) {
-            resetProcessingStateToIdle()
-            return
-        }
-        if (!isDataHandoffSessionActive) {
-            request.releaseReservation()
-            request.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
-            resetProcessingStateToIdle()
-            return
-        }
-
-        val sessionId = withContext(sessionDispatcher) {
-            stateRepository.withConversation(request.contextSnapshot.generation) { sessionManager.getSessionId() }
-        }
-        if (request.isCompleted || !isDataHandoffSessionActive) {
-            request.releaseReservation()
-            request.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
-            resetProcessingStateToIdle()
-            return
-        }
-        stateRepository.withConversation(request.contextSnapshot.generation) { }
-        val mergedXdmFields = stateRepository.mergeXdmFields(
-            stateRepository.resolveXDMContext(request.contextSnapshot, sessionId),
-            request.handoff.xdmFields
-        )
-        responseStartedDispatched = false
-        request.handoff.localMessage?.let(::appendAgentMessage)
-        // Carry forward any feedback dialog left open on an earlier turn.
-        _state.update { currentState ->
-            ChatScreenState.Processing(feedback = currentState.feedback)
-        }
-
-        val result = try {
-            supervisorScope {
-                val responseJob = async {
-                    val conversation = chatService.sendDataHandoff(
-                        request.handoff.routingHint,
-                        mergedXdmFields,
-                        sessionId
-                    )
-                    val timedConversation = if (conversation is RequestStartedFlow<*>) {
-                        @Suppress("UNCHECKED_CAST")
-                        (conversation as RequestStartedFlow<ParsedConversationMessage>)
-                            .onRequestStarted { request.armFirstChunkTimeout(viewModelScope) }
-                    } else {
-                        // Custom/debug services have no request-preparation boundary. Their flow
-                        // starts the request when collection starts, so arm the cap there.
-                        conversation.onStart { request.armFirstChunkTimeout(viewModelScope) }
-                    }
-                    streamConversation(
-                        timedConversation.onEach {
-                            stateRepository.withConversation(request.contextSnapshot.generation) { }
-                        },
-                        isDataHandoff = true
-                    )
+        turnBusy.value = true
+        viewModelScope.launch {
+            var released = false
+            try {
+                val live = liveConversation(contextSnapshot.generation)
+                if (request.isCompleted || !isDataHandoffSessionActive) {
+                    request.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
+                    return@launch
                 }
-                request.requestJob = responseJob
-                if (request.isCompleted) {
-                    responseJob.cancel()
-                }
-                when (val streamResult = responseJob.await()) {
-                    is ConversationStreamResult.Delivered -> DataHandoffDeliveryResult.Delivered
-                    is ConversationStreamResult.Empty ->
-                        DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.EMPTY_RESPONSE)
-                    is ConversationStreamResult.Failed ->
-                        DataHandoffDeliveryResult.Failed(
-                            ConciergeDataHandoffRejectReason.DELIVERY_FAILED,
-                            streamResult.detail
-                        )
-                    // Handoffs never opt into background recovery; mapped for exhaustiveness.
-                    is ConversationStreamResult.Interrupted ->
-                        DataHandoffDeliveryResult.Failed(
-                            ConciergeDataHandoffRejectReason.DELIVERY_FAILED,
-                            streamResult.detail
-                        )
-                }
-            }
-        } catch (e: CancellationException) {
-            if (request.isCompleted) {
-                // streamConversation already removed this turn's placeholder and partial response.
-                // Handoff failures stay silent; localMessage was appended before turnStartIndex
-                // and remains visible, matching iOS.
-                if (request.timedOut) {
-                    handleConversationError(
-                        "Data handoff timed out",
-                        renderInTranscript = false
-                    )
-                } else {
-                    resetProcessingStateToIdle()
-                }
-                return
-            }
-            request.releaseReservation()
-            request.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
-            throw e
-        } catch (e: Exception) {
-            // Reached only when the service call throws synchronously before streamConversation
-            // runs, so this turn has nothing in the transcript yet beyond localMessage.
-            Log.warning(
-                ConciergeConstants.EXTENSION_NAME,
-                TAG,
-                "Failed to forward data handoff (routingHint=${request.handoff.routingHint}): ${e.message}"
-            )
-            handleConversationError(
-                "Failed to forward data handoff: ${e.message}",
-                renderInTranscript = false
-            )
-            DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.DELIVERY_FAILED, e.message)
-        } finally {
-            request.requestJob = null
-        }
-        request.completeAfterReleasingReservation(result)
-    }
-
-    /**
-     * Consumes a conversation stream into the transcript.
-     *
-     * A failure - a mid-stream ERROR frame or a thrown exception - is always a finished turn. For
-     * typed chat, the whole turn is replaced with generic error copy. For a data handoff, everything
-     * added by the streamed response is removed and failure UX is left to the host app. The caller's
-     * completion callback still reports the typed rejection reason.
-     *
-     * @param isDataHandoff when true, failures, empty responses, and cancellations roll back
-     * everything the streamed response added and leave no failure bubble. Any `localMessage`
-     * remains because it was already shown before this turn began. Chat instead renders its
-     * failures, and treats a response with nothing renderable (no visible text and no accepted
-     * element) as one, so its placeholder is never left behind.
-     * @param resendAvailable whether the caller can still resend a typed chat turn that was
-     * interrupted while the app was in the background.
-     * @param attemptBackgrounded whether the app was in the background at any point during this
-     * typed chat attempt. Such an attempt is interrupted when it fails with a transport
-     * [IOException] (not a [ConciergeHttpStatusException], which is a deliberate server rejection)
-     * or its stream ends without the COMPLETED state the service sends on every successful
-     * response. When [resendAvailable], the turn is rolled back without rendering an error and
-     * [ConversationStreamResult.Interrupted] is returned so the caller can resend it; otherwise the
-     * normal error is shown rather than presenting a partial answer as final. A transport failure
-     * after the COMPLETED response arrived ends a typed chat turn as if the stream had closed
-     * cleanly: the delivered answer is kept, and an empty response gets the empty-response handling.
-     */
-    private suspend fun streamConversation(
-        conversation: Flow<ParsedConversationMessage>,
-        isDataHandoff: Boolean,
-        resendAvailable: Boolean = false,
-        attemptBackgrounded: () -> Boolean = { false }
-    ): ConversationStreamResult {
-        currentTurnId = "turn-${++turnSequence}"
-        currentTurnInteractionId = null
-        val contentBuilder = StringBuilder()
-        var hasVisibleContent = false
-        var hasCompleted = false
-        var completedPromptSuggestions = emptyList<String>()
-        var hasError = false
-        var failureDetail: String? = null
-
-        // Snapshot the transcript length before this turn adds anything, so a cancelled or empty
-        // turn can be rolled back completely. appendOrderedElementMessages can append more than
-        // one trailing message for a single turn - one message per CTA, plus a card-carousel
-        // message - so removing only the last message can leave some of them on screen after a
-        // turn the caller was told failed.
-        val turnStartIndex = _messages.value.size
-
-        // Create an empty assistant message once the request reaches the front of the queue.
-        val assistantMessage = ChatMessage(
-            content = MessageContent.Text(""),
-            isFromUser = false,
-            timestamp = System.currentTimeMillis(),
-            citations = emptyList()
-        )
-        _messages.update { currentMessages -> currentMessages + assistantMessage }
-
-        // Ends a turn that wasn't failed or interrupted: with what it rendered, or as an empty
-        // response. Shared by a cleanly closed stream and one whose teardown failed after COMPLETED.
-        fun finishTurn(): ConversationStreamResult {
-            if (hasVisibleContent) {
-                finishConversation()
-                return ConversationStreamResult.Delivered
-            }
-            // Nothing renderable: no text, and no element was accepted (e.g. only custom
-            // elements without a registered renderer). Never leave the placeholder behind.
-            if (isDataHandoff) {
-                // The caller receives EMPTY_RESPONSE; the transcript stays unchanged and
-                // the host app owns failure UX.
+                pendingHandoff = null
+                preparingTurn.set(false)
+                released = true
+                live.deliverHandoff(result, contextSnapshot, request::complete)
+            } catch (e: CancellationException) {
+                request.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
+                throw e
+            } catch (e: Exception) {
                 Log.warning(
                     ConciergeConstants.EXTENSION_NAME,
                     TAG,
-                    "Conversation completed with no renderable content"
+                    "Failed to forward data handoff (routingHint=${result.routingHint}): ${e.message}"
                 )
-                truncateMessagesTo(turnStartIndex)
-                resetProcessingStateToIdle()
-            } else {
-                // A typed chat turn shows the standard error copy, like an ERROR frame, plus
-                // any follow-up suggestions the response supplied.
-                _messages.update { currentMessages ->
-                    currentMessages.take(turnStartIndex) + assistantMessage
-                }
-                disposeRemovedNativeCards()
-                handleConversationError(
-                    "Conversation completed with no renderable content",
-                    promptSuggestions = completedPromptSuggestions
+                request.complete(
+                    DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.DELIVERY_FAILED, e.message)
                 )
+            } finally {
+                if (pendingHandoff === request) pendingHandoff = null
+                if (!released) preparingTurn.set(false)
+                // Hand the composer back unless the handoff is responding.
+                if (!conversationResponding && !preparingTurn.get()) resetProcessingStateToIdle()
+                updateTurnBusy()
             }
-            return ConversationStreamResult.Empty
-        }
-
-        return try {
-            conversation.takeWhile { parsedMessage ->
-                // Any emission proves the service isn't wedged, so stand the first-chunk cap down
-                // and let the turn ceiling alone bound the rest of the response.
-                if (isDataHandoff) {
-                    currentDataHandoff?.noteChunkReceived()
-                }
-                if (parsedMessage.state == ConversationState.ERROR) {
-                    hasError = true
-                    failureDetail = parsedMessage.messageContent.ifBlank { null }
-                    // A partial response may have already appended ordered-element messages
-                    // (cards, CTAs) before this error arrived on the same stream. Roll the whole
-                    // turn back to a single fresh placeholder so typed chat can replace it with
-                    // generic error copy. Handoffs remove that placeholder below and stay silent.
-                    if (isDataHandoff) {
-                        truncateMessagesTo(turnStartIndex)
-                        handleConversationError(
-                            "Conversation error: ${parsedMessage.messageContent}",
-                            renderInTranscript = false
-                        )
-                    } else {
-                        _messages.update { currentMessages ->
-                            currentMessages.take(turnStartIndex) + assistantMessage
-                        }
-                        disposeRemovedNativeCards()
-                        onParsedMessage(parsedMessage, contentBuilder)
-                    }
-                    false
-                } else {
-                    true
-                }
-            }.collect { parsedMessage ->
-                val renderedContent = onParsedMessage(parsedMessage, contentBuilder)
-                hasVisibleContent = hasVisibleContent || renderedContent
-                hasCompleted = hasCompleted || parsedMessage.state == ConversationState.COMPLETED
-                if (parsedMessage.state == ConversationState.COMPLETED) {
-                    completedPromptSuggestions = parsedMessage.promptSuggestions
-                }
-            }
-            when {
-                hasError -> ConversationStreamResult.Failed(failureDetail)
-                !isDataHandoff && !hasCompleted && attemptBackgrounded() -> {
-                    // A connection closed cleanly mid-response (EOF without COMPLETED) is as
-                    // incomplete as one that threw, so don't present the partial answer as final.
-                    Log.warning(
-                        ConciergeConstants.EXTENSION_NAME,
-                        TAG,
-                        "Conversation stream ended before completion while the app was in the background"
-                    )
-                    if (resendAvailable) {
-                        truncateMessagesTo(turnStartIndex)
-                        ConversationStreamResult.Interrupted("Stream ended before completion")
-                    } else {
-                        // Roll back to a single fresh placeholder for the error copy, as for an
-                        // ERROR state, since the partial response may have appended cards or CTAs.
-                        _messages.update { currentMessages ->
-                            currentMessages.take(turnStartIndex) + assistantMessage
-                        }
-                        disposeRemovedNativeCards()
-                        handleConversationError("Stream ended before completion")
-                        ConversationStreamResult.Failed("Stream ended before completion")
-                    }
-                }
-                else -> finishTurn()
-            }
-        } catch (e: CancellationException) {
-            // This turn's content is streamConversation's responsibility, so roll it back here for
-            // a handoff (e.g. timeout/deactivation cancellation) before propagating. Chat keeps its
-            // partial content (its scope is usually shutting down).
-            if (isDataHandoff) {
-                truncateMessagesTo(turnStartIndex)
-            }
-            throw e
-        } catch (e: Exception) {
-            val isTransportFailure = e is IOException && e !is ConciergeHttpStatusException
-            if (!isDataHandoff && isTransportFailure && hasCompleted) {
-                // The response arrived in full (and ResponseCompleted was reported); only the
-                // trailing connection teardown failed, so end the turn exactly as if the stream had
-                // closed cleanly rather than replacing it with a transport error or resending it.
-                Log.debug(
-                    ConciergeConstants.EXTENSION_NAME,
-                    TAG,
-                    "Conversation stream dropped after the response completed: ${e.message}"
-                )
-                return finishTurn()
-            }
-            if (!isDataHandoff && isTransportFailure && resendAvailable && attemptBackgrounded()) {
-                Log.warning(
-                    ConciergeConstants.EXTENSION_NAME,
-                    TAG,
-                    "Conversation stream interrupted while the app was in the background: ${e.message}"
-                )
-                truncateMessagesTo(turnStartIndex)
-                return ConversationStreamResult.Interrupted(e.message)
-            }
-            if (isDataHandoff) {
-                truncateMessagesTo(turnStartIndex)
-            }
-            handleConversationError(
-                "Failed to process response: ${e.message}",
-                renderInTranscript = !isDataHandoff
-            )
-            ConversationStreamResult.Failed(e.message)
         }
     }
 
@@ -1645,21 +1175,11 @@ class ConciergeChatViewModel : AndroidViewModel {
                     conversationId = currentConversationId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID,
                     interactionId = parsedMessage.interactionId ?: ConciergeConstants.TrackingEvent.UNKNOWN_ID
                 ))
-                _state.update { currentState ->
-                    when (currentState) {
-                        is ChatScreenState.Processing -> ChatScreenState.Idle(
-                            feedback = currentState.feedback
-                        )
-                        else -> currentState
-                    }
-                }
                 hasVisibleContent
             }
 
-            ConversationState.ERROR -> {
-                handleConversationError("Conversation error: ${parsedMessage.messageContent}")
-                false
-            }
+            // The conversation ends the turn at an ERROR state without presenting it.
+            ConversationState.ERROR -> false
 
             else -> {
                 appendToAssistantMessage(parsedMessage, contentBuilder)
@@ -1967,30 +1487,9 @@ class ConciergeChatViewModel : AndroidViewModel {
     }
 
     /**
-     * Handles errors during conversation
-     * @param errorMessage The error message to display
-     * @param promptSuggestions suggestions the response supplied, shown under the error copy.
-     */
-    private fun handleConversationError(
-        errorMessage: String,
-        renderInTranscript: Boolean = true,
-        promptSuggestions: List<String> = emptyList()
-    ) {
-        // Keep the raw technical detail for diagnostics (logs + telemetry only)...
-        Log.error(ConciergeConstants.EXTENSION_NAME, TAG, "Conversation error: $errorMessage")
-        dispatchTrackingEvent(ConciergeTrackingEvent.ErrorOccurred(errorMessage))
-        if (renderInTranscript) {
-            // Never surface the raw exception to the user. Show generic copy instead.
-            renderTurnMessage(DEFAULT_CONVERSATION_ERROR_MESSAGE, promptSuggestions)
-        } else {
-            resetProcessingStateToIdle()
-        }
-    }
-
-    /**
      * Replaces this turn's assistant placeholder with [message] and returns the chat to Idle.
      *
-     * Split out from [handleConversationError] so rendering and state reset stay atomic.
+     * Rendering and the state reset stay together so they're atomic.
      */
     private fun renderTurnMessage(message: String, promptSuggestions: List<String> = emptyList()) {
         replaceAssistantMessageContent(
@@ -2185,39 +1684,31 @@ class ConciergeChatViewModel : AndroidViewModel {
     internal fun deactivateDataHandoffSession() {
         isDataHandoffSessionActive = false
         ActiveConciergeDataHandoffForwarder.unregister(dataHandoffForwarder)
-        currentDataHandoff?.let { request ->
-            request.completeAfterReleasingReservation(
-                DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION)
-            )
-            request.requestJob?.cancel()
-        }
+        pendingHandoff?.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
+        conversation?.abandonHandoff()
     }
 
     private fun isSpeechGenerationAdmitted(generation: Long): Boolean =
         stateRepository.state.value.let { !it.resetInProgress && it.resetGeneration == generation }
 
-    private fun endConversationForIdentityReset(generation: Long) {
-        val hadActiveTurn = currentChatJob?.isActive == true || currentDataHandoff != null
-        val hadConversation = _messages.value.isNotEmpty() || hadActiveTurn
-        val conversationId = currentConversationId
-        currentChatJob?.cancel()
-        feedbackJobs.toList().forEach { it.cancel() }
-        currentDataHandoff?.let { request ->
-            request.completeAfterReleasingReservation(
-                DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION)
-            )
-            request.requestJob?.cancel()
+    /**
+     * Ends the conversation for an identity reset. The conversation is the reset participant: it
+     * acknowledges the reset after [clearForIdentityReset] clears the chat through its presenter.
+     */
+    private fun onIdentityReset(generation: Long) {
+        pendingHandoff?.complete(DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION))
+        val current = conversation
+        if (current != null && !current.state.value.isClosed) {
+            current.close(ConciergeCloseReason.IDENTITY_RESET, generation)
         }
-        while (true) {
-            when (val request = conversationRequests.tryReceive().getOrNull() ?: break) {
-                is ConversationRequest.Chat -> pendingConversationRequests.decrementAndGet()
-                is ConversationRequest.DataHandoff -> {
-                    request.completeAfterReleasingReservation(
-                        DataHandoffDeliveryResult.Failed(ConciergeDataHandoffRejectReason.NO_ACTIVE_SESSION)
-                    )
-                }
-            }
-        }
+        // Clears the chat when there was no open conversation to do it.
+        clearForIdentityReset(generation)
+    }
+
+    private fun clearForIdentityReset(generation: Long = stateRepository.state.value.resetGeneration) {
+        if (generation <= clearedResetGeneration) return
+        clearedResetGeneration = generation
+        turnInProgress = false
         speechCapturing.setListener(null)
         speechCapturing.endCapture()
         captureListener = createCaptureListener(generation)
@@ -2231,9 +1722,6 @@ class ConciergeChatViewModel : AndroidViewModel {
         _state.value = ChatScreenState.Idle()
         _webviewOverlay.value = null
         _showWelcomeCard.value = welcomeConfig.value.showWelcomeCard
-        stateRepository.acknowledgeIdentityReset(
-            resetParticipant, generation, hadConversation, conversationId, hadActiveTurn
-        )
     }
 
     /**
@@ -2263,40 +1751,34 @@ class ConciergeChatViewModel : AndroidViewModel {
     }
 
     override fun onCleared() {
-        val hadActiveTurn = currentChatJob?.isActive == true || currentDataHandoff != null
-        val hadConversation = _messages.value.isNotEmpty() || hadActiveTurn
-        val conversationId = currentConversationId
         appLifecycle?.removeObserver(appLifecycleObserver)
         deactivateDataHandoffSession()
         nativeCards.disposeAll()
-        conversationRequests.close()
-        currentChatJob?.cancel()
-        feedbackJobs.toList().forEach { it.cancel() }
         imageProvider.clear()
         speechCapturing.setListener(null)
         speechCapturing.release()
+        // Closing acknowledges a pending identity reset and leaves the reset participants.
+        conversation?.close()
+        conversation?.presenter = null
         chatService.cleanup()
-        stateRepository.acknowledgeIdentityReset(
-            resetParticipant, stateRepository.state.value.resetGeneration,
-            hadConversation, conversationId, hadActiveTurn
-        )
-        stateRepository.unregisterResetParticipant(resetParticipant)
         super.onCleared()
     }
-}
 
-/**
- * Count of conversation requests queued or processing. Updates are atomic:
- * [compareAndSet] is the single-occupant gate used by data handoffs and programmatic messages.
- */
-internal class PendingRequestCounter {
-    private val value = MutableStateFlow(0)
+    /** A data handoff waiting for its conversation, whose [completion] runs exactly once. */
+    private class PendingHandoff(private val completion: (DataHandoffDeliveryResult) -> Unit) {
+        private val completed = AtomicBoolean(false)
 
-    val count: StateFlow<Int> = value.asStateFlow()
+        val isCompleted: Boolean
+            get() = completed.get()
 
-    fun incrementAndGet(): Int = value.updateAndGet { it + 1 }
-
-    fun decrementAndGet(): Int = value.updateAndGet { it - 1 }
-
-    fun compareAndSet(expect: Int, update: Int): Boolean = value.compareAndSet(expect, update)
+        fun complete(result: DataHandoffDeliveryResult) {
+            if (!completed.compareAndSet(false, true)) return
+            // The completion is app code; a throw must not take the conversation down with it.
+            try {
+                completion(result)
+            } catch (e: Exception) {
+                Log.warning(ConciergeConstants.EXTENSION_NAME, TAG, "Data handoff completion threw: ${e.message}")
+            }
+        }
+    }
 }

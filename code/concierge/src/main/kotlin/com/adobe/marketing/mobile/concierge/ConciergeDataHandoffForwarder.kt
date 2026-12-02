@@ -41,7 +41,7 @@ internal sealed class DataHandoffDeliveryResult {
 
 /**
  * Routes data handoffs to the chat host currently rendered by the app. Keeping this registry at
- * the UI boundary means the service response uses the same transcript and request queue as a user
+ * the UI boundary means the service response uses the same conversation and transcript as a user
  * message rather than starting an independent background conversation.
  *
  * Holds at most one active forwarder. If two chat hosts are rendered at once (e.g. two Activities,

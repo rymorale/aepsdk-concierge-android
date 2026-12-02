@@ -30,7 +30,7 @@ package com.adobe.marketing.mobile.concierge
  * [ConciergeConstants.DataHandoff.RESERVED_XDM_KEYS] are rejected, as is any value that isn't
  * JSON-safe (`String`, `Boolean`, finite `Int`/`Long`/`Double`/`Float`, or a `Map`/`List` of
  * further JSON-safe values, up to a bounded nesting depth; null is allowed inside lists).
- * @property localMessage Message to render in chat immediately before its queued handoff starts.
+ * @property localMessage Message to render in chat immediately before its handoff starts.
  */
 internal data class ConciergeDataHandoffEvent(
     val routingHint: String,

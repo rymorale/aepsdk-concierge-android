@@ -155,7 +155,7 @@ Concierge.updateXDMContext(mapOf("loyalty" to mapOf("tier" to null)))
   request adopts the context. When a session expires, its context is not sent with later requests,
   and the next update starts from an empty context. `MobileCore.resetIdentities()` also clears it.
 - **Timing:** A chat message or handoff captures the context when it's submitted. Updates made
-  after that don't change requests that are already queued.
+  after that don't change requests that are already in progress.
 - **Data handoffs:** The handoff's `xdmFields` are deep-merged over the held context using the same
   rules, and the handoff values win. The held context itself isn't changed.
 - **Visibility:** The context is included in the **Brand Concierge Query Submitted** Event Hub
@@ -261,15 +261,16 @@ Concierge.sendDataHandoff(
   | `RESERVED_KEY_COLLISION` | `xdmFields` used an SDK-reserved top-level key such as `identityMap`. |
   | `INVALID_XDM_FIELD_VALUE` | `xdmFields` contained a value that cannot be serialized as JSON. |
   | `NO_ACTIVE_SESSION` | No rendered Concierge chat session was available to receive the handoff. |
-  | `CHAT_IN_PROGRESS` | A chat turn or another handoff is active or waiting. Retry after it completes. |
+  | `CHAT_IN_PROGRESS` | A chat turn or another handoff is in progress. Retry after it completes. |
   | `DELIVERY_FAILED` | Brand Concierge returned an error or the service request could not complete. |
   | `EMPTY_RESPONSE` | Brand Concierge completed without any text, cards, or CTAs to render. |
   | `DELIVERY_TIMEOUT` | Brand Concierge did not complete within the handoff delivery timeout. |
   | `NO_RESPONSE` | The extension did not respond, for example because the request timed out. |
 
-Chat messages use a finite FIFO queue. Data handoffs never join that queue: if a chat message or
-another handoff is active or waiting, the SDK immediately reports `CHAT_IN_PROGRESS` and does not
-render `localMessage` or call the service. Retry the handoff after the active request completes.
+Only one chat message or handoff runs at a time, and nothing is queued. The chat UI ignores a new
+message while a reply is in progress. If a chat message or another handoff is in progress, the SDK
+immediately reports `CHAT_IN_PROGRESS` for a handoff and does not render `localMessage` or call the
+service. Retry the handoff after the active request completes.
 After an accepted handoff starts, delivery failures, empty responses, and timeouts do not add an
 error message to the transcript. An already-rendered `localMessage` remains visible, and the host
 app owns any failure UI based on the completion result.
@@ -327,7 +328,7 @@ Concierge.registerCardRenderer("catalogRenderer") { element, context, saveState 
   invalid or over-limit elements are rejected and logged before rendering.
 - **`context`**: the SDK's card context, not the element's `rendererContext`. Updated when card state or the busy/latest flags change. `cardId`; `sessionId`, `conversationId`,
   `interactionId` (each may be absent); `sequence` (Int, this card's activation order in the chat);
-  `isBusy` (a chat or handoff turn is queued or in progress, or identity reset is in progress);
+  `isBusy` (a chat or handoff turn is in progress, or identity reset is in progress);
   `isStale` (currently always `false`; reserved for possible future session-expiry handling); `isLatest`
   (this is the most recently activated card of its `rendererId` in the chat); `state` (this card's last
   saved state, if any).

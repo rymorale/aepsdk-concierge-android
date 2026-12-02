@@ -608,6 +608,18 @@ class ConciergeChatViewModelTest {
     private lateinit var app: Application
     private lateinit var mockServiceProvider: ServiceProvider
 
+    private val DEFAULT_ERROR = "Sorry, I encountered an error. Please try again."
+
+    // Like the real session manager: no session until the first request starts [sessionId].
+    private fun startSessionOnFirstRequest(sessionId: String) {
+        var current: String? = null
+        every { ConciergeSessionManager.instance.currentSessionIdOrNull() } answers { current }
+        every { ConciergeSessionManager.instance.getSessionId() } answers {
+            current = sessionId
+            sessionId
+        }
+    }
+
     @Before
     fun setUp() {
         ConciergeStateRepository.instance.clear()
@@ -1024,7 +1036,7 @@ class ConciergeChatViewModelTest {
     fun `data handoff snapshots held XDM context when enqueued not when processed`() = runTest {
         val fakeSpeech = FakeSpeechCapturing()
         val chatClient = mockk<ConciergeConversationServiceClient>()
-        every { ConciergeSessionManager.instance.currentSessionIdOrNull() } returns null
+        startSessionOnFirstRequest("session-1")
         ConciergeStateRepository.instance.updateXDMContext(mapOf("fan" to mapOf("tier" to "silver")))
         val handoff = ConciergeDataHandoffEvent("checkout", mapOf("routing" to "checkout"))
         val expected = mapOf(
@@ -1064,6 +1076,7 @@ class ConciergeChatViewModelTest {
         try {
             vm.enqueueDataHandoff(handoff) { result = it }
             every { ConciergeSessionManager.instance.getSessionId() } returns "session-2"
+            every { ConciergeSessionManager.instance.currentSessionIdOrNull() } returns "session-2"
             advanceUntilIdle()
 
             assertEquals(DataHandoffDeliveryResult.Delivered, result)
@@ -1447,7 +1460,7 @@ class ConciergeChatViewModelTest {
         vm.processEvent(ChatEvent.SendMessage("hello"))
         advanceUntilIdle()
 
-        assertEquals(listOf("boom", "hello", "hi"), vm.messages.value.map { it.text })
+        assertEquals(listOf("boom", DEFAULT_ERROR, "hello", "hi"), vm.messages.value.map { it.text })
     }
 
     @Test
@@ -1484,19 +1497,14 @@ class ConciergeChatViewModelTest {
     }
 
     @Test
-    fun `chat message is not tracked or cleared when the conversation queue is full`() = runTest {
+    fun `chat message sent while a response is in progress is ignored`() = runTest {
         val fakeSpeech = FakeSpeechCapturing()
         val chatClient = mockk<ConciergeConversationServiceClient>()
         val firstTurnCanFinish = CompletableDeferred<Unit>()
         val dispatchedEvents = mutableListOf<Event>()
-        every { chatClient.chat(any(), emptyMap(), any()) } answers {
-            val message = invocation.args[0] as String
-            flow {
-                if (message == "First") {
-                    firstTurnCanFinish.await()
-                }
-                emit(ParsedConversationMessage("$message response", ConversationState.COMPLETED))
-            }
+        every { chatClient.chat("First", emptyMap(), any()) } returns flow {
+            firstTurnCanFinish.await()
+            emit(ParsedConversationMessage("First response", ConversationState.COMPLETED))
         }
         val vm = ConciergeChatViewModel(
             app,
@@ -1508,21 +1516,22 @@ class ConciergeChatViewModelTest {
 
         vm.processEvent(ChatEvent.SendMessage("First"))
         runCurrent()
-        repeat(64) { index ->
-            vm.processEvent(ChatEvent.SendMessage("Queued $index"))
-        }
-        val eventsBeforeRejectedMessage = dispatchedEvents.size
-        vm.onTextStateChanged("Dropped")
+        val eventsBeforeIgnoredMessage = dispatchedEvents.size
+        vm.onTextStateChanged("Ignored")
 
-        vm.processEvent(ChatEvent.SendMessage("Dropped"))
+        vm.processEvent(ChatEvent.SendMessage("Ignored"))
+        advanceUntilIdle()
 
-        assertEquals(eventsBeforeRejectedMessage, dispatchedEvents.size)
-        assertEquals(UserInputState.Editing("Dropped"), vm.inputState.value)
-        assertTrue(vm.state.value is ChatScreenState.Error)
+        assertEquals(eventsBeforeIgnoredMessage, dispatchedEvents.size)
+        assertEquals(UserInputState.Editing("Ignored"), vm.inputState.value)
+        assertTrue(vm.state.value is ChatScreenState.Processing)
         assertEquals(listOf("First", ""), vm.messages.value.map { it.text })
 
         firstTurnCanFinish.complete(Unit)
         advanceUntilIdle()
+
+        assertEquals(listOf("First", "First response"), vm.messages.value.map { it.text })
+        verify(exactly = 0) { chatClient.chat("Ignored", any(), any()) }
     }
 
     @Test
@@ -2705,7 +2714,7 @@ class ConciergeChatViewModelTest {
     }
 
     @Test
-    fun `resend after the session expired in the background uses a new session and its XDM context`() = runTest {
+    fun `response interrupted past the session timeout fails and the next message renews the conversation`() = runTest {
         val chatClient = mockk<ConciergeConversationServiceClient>()
         val dropConnection = CompletableDeferred<Unit>()
         ConciergeStateRepository.instance.updateXDMContext(mapOf("held" to true))
@@ -2713,7 +2722,7 @@ class ConciergeChatViewModelTest {
             dropConnection.await()
             throw IOException("Connection reset")
         }
-        every { chatClient.chat("Hi", emptyMap(), "session-2") } returns flow {
+        every { chatClient.chat("Again", emptyMap(), "session-2") } returns flow {
             emit(ParsedConversationMessage("Answer", ConversationState.COMPLETED))
         }
 
@@ -2728,15 +2737,23 @@ class ConciergeChatViewModelTest {
         dropConnection.complete(Unit)
         advanceUntilIdle()
 
-        // The session times out while the app is away.
+        // The session times out while the app is away, so the message isn't resent on it.
         every { ConciergeSessionManager.instance.currentSessionIdOrNull() } returns null
-        every { ConciergeSessionManager.instance.getSessionId() } returns "session-2"
         appLifecycle.moveToForeground()
         advanceUntilIdle()
 
-        assertEquals(listOf("Hi", "Answer"), vm.messages.value.map { it.text })
+        assertEquals(listOf("Hi", DEFAULT_ERROR), vm.messages.value.map { it.text })
+        assertTrue(vm.state.value is ChatScreenState.Idle)
+
+        // The next message continues the transcript on a new conversation and session.
+        every { ConciergeSessionManager.instance.getSessionId() } returns "session-2"
+        every { ConciergeSessionManager.instance.currentSessionIdOrNull() } returns "session-2"
+        vm.processEvent(ChatEvent.SendMessage("Again"))
+        advanceUntilIdle()
+
+        assertEquals(listOf("Hi", DEFAULT_ERROR, "Again", "Answer"), vm.messages.value.map { it.text })
         verify(exactly = 1) { chatClient.chat("Hi", mapOf("held" to true), "session-1") }
-        verify(exactly = 1) { chatClient.chat("Hi", emptyMap(), "session-2") }
+        verify(exactly = 1) { chatClient.chat("Again", emptyMap(), "session-2") }
     }
 
     @Test
